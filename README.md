@@ -9,6 +9,19 @@
 - **Real trade bursts matter:** Real Bitcoin trade bursts cause far heavier inventory swings than smooth Poisson models predict.
 - **Queue-position paradox:** Standing first in line earns extra edge in calm markets, **but turns sharply negative during bursts** unless you pull quotes when order flow goes one-sided.
 
+<details>
+<summary>Key terms (plain English)</summary>
+
+- **Limit Order Book (LOB):** The live list of resting buy and sell orders on an exchange, ranked by price and arrival time.
+- **FIFO queue priority:** First-in, first-out ordering at each price level. Cancelling and re-posting an order sends you to the back of the line.
+- **Tick:** The smallest allowed price step on an exchange (e.g., $0.50 on Deribit BTC perpetuals).
+- **Adverse selection (toxic flow):** Getting filled by a counterparty who knows more than you — right before the price moves against you.
+- **Markout:** The price move right after you get filled (e.g., 5 seconds later), measuring whether a fill was profitable or toxic.
+- **Hawkes process (order-flow clustering):** A statistical model where each trade temporarily raises the chance of more trades right afterward, capturing real exchange bursts (unlike smooth Poisson arrivals).
+- **Order-book imbalance (OBI):** Whether there is much more resting volume on the buy side or the sell side, signalling short-term price pressure.
+
+</details>
+
 ---
 
 ## Technical Overview
