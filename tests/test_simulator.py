@@ -93,6 +93,42 @@ def test_exact_crn_exogenous_pairing_across_policies() -> None:
     )
 
 
+def test_exact_crn_jumps_and_lp_shared_between_hawkes_and_poisson(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Changing Hawkes params (e.g. Hawkes vs Poisson) must NOT desynchronize jump/LP schedules."""
+    from queue_mm.hawkes import HawkesParams
+    from queue_mm.lob import IntegerTickLOB
+
+    orig_exec = IntegerTickLOB.execute_market_order
+
+    def _capture_toxic_times(hp: HawkesParams) -> list[tuple[float, int, int]]:
+        recorded: list[tuple[float, int, int]] = []
+
+        def spy_exec(self: IntegerTickLOB, aggressor_side: int, qty: int, time: float, **kwargs):
+            if kwargs.get("is_toxic_sweep", False):
+                recorded.append((time, aggressor_side, qty))
+            return orig_exec(self, aggressor_side, qty, time, **kwargs)
+
+        monkeypatch.setattr(IntegerTickLOB, "execute_market_order", spy_exec)
+        cfg = SimConfig(horizon_s=80.0, custom_hawkes_params=hp)
+        run_simulation(make_policy("naive-fixed"), cfg, seed=12345)
+        return recorded
+
+    hp_hawkes = HawkesParams(mu_buy=2.2, mu_sell=1.6, alpha_self=2.0, alpha_cross=0.7, beta=7.8)
+    hp_pois = HawkesParams(
+        mu_buy=hp_hawkes.stationary_intensity_buy,
+        mu_sell=hp_hawkes.stationary_intensity_sell,
+        alpha_self=0.0,
+        alpha_cross=0.0,
+        beta=1.0,
+    )
+    tox_h = _capture_toxic_times(hp_hawkes)
+    tox_p = _capture_toxic_times(hp_pois)
+    assert len(tox_h) > 10
+    assert tox_h == tox_p, "Toxic sweep schedule desynchronized between Hawkes and Poisson on same seed!"
+
+
 def test_total_cancel_count_exposed_in_attribution() -> None:
     """PathAttribution must report pure cancel_count and total_cancel_count alongside cancel_replace_count."""
     cfg = SimConfig(horizon_s=60.0, latency_ms=5.0)

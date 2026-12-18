@@ -578,7 +578,8 @@ def plot_exp5(exp5: dict[str, Any], out_path: Path) -> None:
     ax_qq.set_ylim(0.0, q_lim)
     ax_qq.set_xlabel("Theoretical Exp(1) Quantiles")
     ax_qq.set_ylabel("Empirical Compensator Increment Quantiles ΔΛ")
-    ax_qq.set_title("A. Time-Rescaling Theorem Q–Q Check (BTC-PERP 5ms Waves)")
+    coal_ms = float(exp5.get("coalesce_ms", 0.0))
+    ax_qq.set_title(f"A. Time-Rescaling Theorem Q–Q Check (BTC-PERP {coal_ms:g}ms Waves)")
     ax_qq.legend(loc="upper left", fontsize=8.4)
     callout = (
         f"N = {mle['n_events']} waves ({mle['horizon_s']:.0f}s)\n"
@@ -855,7 +856,7 @@ def plot_exp6(exp6: dict[str, Any], out_path: Path) -> None:
             if pname == "queue-aware-full":
                 ax_age.text(
                     x_age[0],
-                    mo5[0] + ci[0] + 0.035,
+                    mo5[0] + ci[0] + 0.065,
                     f"{tox[0]:.0f}% tox",
                     ha="center",
                     va="bottom",

@@ -33,6 +33,8 @@ from queue_mm.hawkes import (
 
 DERIBIT_API_BASE = "https://www.deribit.com/api/v2/public"
 _RHO_MAX = 0.995
+_Z_LO = np.array([-18.0, -18.0, -10.0, -18.0, -18.0], dtype=np.float64)
+_Z_HI = np.array([12.0, 12.0, 10.0, 18.0, 18.0], dtype=np.float64)
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,11 +103,12 @@ def _sigmoid(x: float) -> float:
 
 def _unpack_unconstrained(z: np.ndarray) -> tuple[float, float, float, float, float, float, float]:
     """Map unconstrained R^5 vector z = (u_b, u_s, u_beta, u_rho, u_phi) to stationary params."""
-    u_b = float(np.clip(z[0], -18.0, 12.0))
-    u_s = float(np.clip(z[1], -18.0, 12.0))
-    u_beta = float(np.clip(z[2], -10.0, 10.0))
-    u_rho = float(np.clip(z[3], -18.0, 18.0))
-    u_phi = float(np.clip(z[4], -18.0, 18.0))
+    zc = np.clip(z, _Z_LO, _Z_HI)
+    u_b = float(zc[0])
+    u_s = float(zc[1])
+    u_beta = float(zc[2])
+    u_rho = float(zc[3])
+    u_phi = float(zc[4])
 
     mu_b = math.exp(u_b)
     mu_s = math.exp(u_s)
@@ -135,6 +138,47 @@ def _pack_unconstrained(params: HawkesParams) -> np.ndarray:
     )
 
 
+def _seg_integral_and_grad(
+    t_a: float,
+    t_b: float,
+    t_ref: float,
+    r_b_ref: float,
+    r_s_ref: float,
+    d_b_ref: float,
+    d_s_ref: float,
+    beta: float,
+) -> tuple[float, float, float, float, float]:
+    """Exact integral of (1, R_b(u), R_s(u)) and their d/dbeta over [t_a, t_b] given state at t_ref <= t_a."""
+    if t_b <= t_a:
+        return 0.0, 0.0, 0.0, 0.0, 0.0
+    dt0 = t_a - t_ref
+    dt = t_b - t_a
+    if dt0 > 0.0:
+        x0 = beta * dt0
+        dec0 = math.exp(-x0) if x0 < 700.0 else 0.0
+        db0 = dec0 * (d_b_ref + dt0 * r_b_ref)
+        ds0 = dec0 * (d_s_ref + dt0 * r_s_ref)
+        rb0 = dec0 * r_b_ref
+        rs0 = dec0 * r_s_ref
+    else:
+        rb0, rs0, db0, ds0 = r_b_ref, r_s_ref, d_b_ref, d_s_ref
+
+    x = beta * dt
+    if x < 1e-5:
+        g = dt * (1.0 - 0.5 * x + (x * x) / 6.0)
+        dg = (dt * dt) * (-0.5 + x / 3.0 - (x * x) / 8.0)
+    elif x < 700.0:
+        em1 = math.expm1(-x)
+        ex = math.exp(-x)
+        g = -em1 / beta
+        dg = (x * ex + em1) / (beta * beta)
+    else:
+        g = 1.0 / beta
+        dg = -1.0 / (beta * beta)
+
+    return dt, rb0 * g, rs0 * g, -db0 * g + rb0 * dg, -ds0 * g + rs0 * dg
+
+
 def hawkes_log_likelihood_and_grad(
     times: np.ndarray,
     sides: np.ndarray,
@@ -144,8 +188,15 @@ def hawkes_log_likelihood_and_grad(
     alpha_s: float,
     alpha_c: float,
     beta: float,
+    *,
+    dead_time_s: float = 0.0,
 ) -> tuple[float, np.ndarray]:
     """Exact O(N) recursive log-likelihood and gradient wrt (mu_b, mu_s, alpha_s, alpha_c, beta).
+
+    Strictly predictable left-limit intensity: simultaneous timestamps (``dt == 0``) evaluate
+    against ``t_j < t_k`` only (invariant to tie-ordering). When ``dead_time_s > 0``, computes
+    the exact Type-I per-side refractory dead-time-adjusted likelihood by integrating each
+    side's intensity strictly over its active non-refractory intervals.
 
     Parameters
     ----------
@@ -155,13 +206,15 @@ def hawkes_log_likelihood_and_grad(
         1-D integer array of signs in {+1 (BUY), -1 (SELL)}.
     horizon:
         Observation horizon T >= times[-1].
+    dead_time_s:
+        Optional per-side Type-I refractory dead time (in seconds) matching same-side wave
+        coalescence. Default 0.0 (standard un-censored bivariate Hawkes process).
     """
     n = int(times.size)
     if n == 0:
         ll = -(mu_b + mu_s) * horizon
         return ll, np.array([-horizon, -horizon, 0.0, 0.0, 0.0], dtype=np.float64)
 
-    # 1. Exact O(N) forward recursion for sum_k log lambda_{s_k}(t_k-) and its partials
     log_sum = 0.0
     g_mub = 0.0
     g_mus = 0.0
@@ -173,25 +226,60 @@ def hawkes_log_likelihood_and_grad(
     r_s = 0.0
     d_b = 0.0  # -d(r_b)/d(beta)
     d_s = 0.0  # -d(r_s)/d(beta)
+    pend_b = 0.0
+    pend_s = 0.0
     t_prev = 0.0
+    ready_b = 0.0
+    ready_s = 0.0
+    comp_dt = 0.0
 
     times_list = times.tolist()
     sides_list = sides.tolist()
     exp_fn = math.exp
     log_fn = math.log
+    use_dt = dead_time_s > 0.0
 
     for idx in range(n):
         t_k = times_list[idx]
         s_k = sides_list[idx]
         dt = t_k - t_prev
         if dt > 0.0:
+            # Flush pending jumps from t_prev (strictly t_j < t_k) before advancing to t_k
+            r_b += pend_b
+            r_s += pend_s
+            pend_b = 0.0
+            pend_s = 0.0
+
+            if use_dt:
+                dt_b, irb_b, irs_b, dirb_b, dirs_b = _seg_integral_and_grad(
+                    max(t_prev, ready_b), t_k, t_prev, r_b, r_s, d_b, d_s, beta
+                )
+                dt_s, irb_s, irs_s, dirb_s, dirs_s = _seg_integral_and_grad(
+                    max(t_prev, ready_s), t_k, t_prev, r_b, r_s, d_b, d_s, beta
+                )
+                comp_dt += (
+                    mu_b * dt_b
+                    + alpha_s * irb_b
+                    + alpha_c * irs_b
+                    + mu_s * dt_s
+                    + alpha_c * irb_s
+                    + alpha_s * irs_s
+                )
+                g_mub -= dt_b
+                g_mus -= dt_s
+                g_as -= irb_b + irs_s
+                g_ac -= irs_b + irb_s
+                g_beta -= (
+                    alpha_s * dirb_b + alpha_c * dirs_b + alpha_c * dirb_s + alpha_s * dirs_s
+                )
+
             x = beta * dt
             decay = exp_fn(-x) if x < 700.0 else 0.0
             d_b = decay * (d_b + dt * r_b)
             d_s = decay * (d_s + dt * r_s)
             r_b *= decay
             r_s *= decay
-        t_prev = t_k
+            t_prev = t_k
 
         if s_k == BUY:
             lam = mu_b + alpha_s * r_b + alpha_c * r_s
@@ -203,7 +291,9 @@ def hawkes_log_likelihood_and_grad(
             g_as += r_b * inv_lam
             g_ac += r_s * inv_lam
             g_beta -= (alpha_s * d_b + alpha_c * d_s) * inv_lam
-            r_b += 1.0
+            pend_b += 1.0
+            if use_dt:
+                ready_b = t_k + dead_time_s
         else:
             lam = mu_s + alpha_c * r_b + alpha_s * r_s
             if lam <= 1e-300:
@@ -214,24 +304,48 @@ def hawkes_log_likelihood_and_grad(
             g_as += r_s * inv_lam
             g_ac += r_b * inv_lam
             g_beta -= (alpha_c * d_b + alpha_s * d_s) * inv_lam
-            r_s += 1.0
+            pend_s += 1.0
+            if use_dt:
+                ready_s = t_k + dead_time_s
 
-    # 2. Exact closed-form compensator integral Lambda(T) and its partials (vectorized)
+    if use_dt:
+        r_b += pend_b
+        r_s += pend_s
+        if horizon > t_prev:
+            dt_b, irb_b, irs_b, dirb_b, dirs_b = _seg_integral_and_grad(
+                max(t_prev, ready_b), horizon, t_prev, r_b, r_s, d_b, d_s, beta
+            )
+            dt_s, irb_s, irs_s, dirb_s, dirs_s = _seg_integral_and_grad(
+                max(t_prev, ready_s), horizon, t_prev, r_b, r_s, d_b, d_s, beta
+            )
+            comp_dt += (
+                mu_b * dt_b
+                + alpha_s * irb_b
+                + alpha_c * irs_b
+                + mu_s * dt_s
+                + alpha_c * irb_s
+                + alpha_s * irs_s
+            )
+            g_mub -= dt_b
+            g_mus -= dt_s
+            g_as -= irb_b + irs_s
+            g_ac -= irs_b + irb_s
+            g_beta -= alpha_s * dirb_b + alpha_c * dirs_b + alpha_c * dirb_s + alpha_s * dirs_s
+        return log_sum - comp_dt, np.array([g_mub, g_mus, g_as, g_ac, g_beta], dtype=np.float64)
+
+    # 2. Exact closed-form compensator integral Lambda(T) and its partials (vectorized, dead_time_s == 0)
     tau = np.maximum(0.0, horizon - times)
     x_arr = beta * tau
-    # g_k = (1 - exp(-x)) / beta = tau * (-expm1(-x) / x)
     small = x_arr < 1e-5
     safe_x = np.where(small, 1.0, x_arr)
     expm1_neg = np.expm1(-safe_x)
     exp_neg = np.exp(-safe_x)
 
-    # Integral kernel factor (1 - exp(-beta * tau)) / beta
     g_terms = np.where(
         small,
         tau * (1.0 - 0.5 * x_arr + (x_arr * x_arr) / 6.0),
         -expm1_neg / beta,
     )
-    # Derivative d/dbeta [(1 - exp(-beta * tau)) / beta] = (x*exp(-x) - (1 - exp(-x))) / beta^2
     dg_terms = np.where(
         small,
         (tau * tau) * (-0.5 + x_arr / 3.0 - (x_arr * x_arr) / 8.0),
@@ -262,6 +376,8 @@ def hawkes_log_likelihood(
     events: list[tuple[float, int]],
     horizon: float,
     params: HawkesParams,
+    *,
+    dead_time_s: float = 0.0,
 ) -> float:
     """Exact O(N) bivariate Hawkes log-likelihood for ``events`` on ``[0, horizon]``."""
     times = np.fromiter((t for t, _ in events), dtype=np.float64, count=len(events))
@@ -275,77 +391,151 @@ def hawkes_log_likelihood(
         params.alpha_self,
         params.alpha_cross,
         params.beta,
+        dead_time_s=dead_time_s,
     )
     return ll
 
 
-def poisson_log_likelihood(n_buy: int, n_sell: int, horizon: float) -> float:
+def active_observation_durations(
+    events: list[tuple[float, int]],
+    horizon: float,
+    dead_time_s: float = 0.0,
+) -> tuple[float, float]:
+    """Total active (non-refractory) observation durations ``(T_buy, T_sell)`` on ``[0, horizon]``."""
+    if dead_time_s <= 0.0 or not events:
+        return horizon, horizon
+    act_b = 0.0
+    act_s = 0.0
+    t_prev = 0.0
+    ready_b = 0.0
+    ready_s = 0.0
+    for t_k, side in events:
+        if t_k > t_prev:
+            act_b += max(0.0, t_k - max(t_prev, ready_b))
+            act_s += max(0.0, t_k - max(t_prev, ready_s))
+            t_prev = t_k
+        if side == BUY:
+            ready_b = max(ready_b, t_k + dead_time_s)
+        else:
+            ready_s = max(ready_s, t_k + dead_time_s)
+    if horizon > t_prev:
+        act_b += max(0.0, horizon - max(t_prev, ready_b))
+        act_s += max(0.0, horizon - max(t_prev, ready_s))
+    return act_b, act_s
+
+
+def poisson_log_likelihood(
+    n_buy: int,
+    n_sell: int,
+    horizon: float,
+    *,
+    active_buy_s: float | None = None,
+    active_sell_s: float | None = None,
+) -> float:
     """Exact maximized log-likelihood of a bivariate homogeneous Poisson process."""
-    if horizon <= 0.0:
-        raise ValueError("horizon must be positive.")
+    t_b = horizon if active_buy_s is None else active_buy_s
+    t_s = horizon if active_sell_s is None else active_sell_s
+    if t_b <= 0.0 or t_s <= 0.0:
+        raise ValueError("Effective observation horizon must be positive.")
     ll = 0.0
     if n_buy > 0:
-        ll += n_buy * math.log(n_buy / horizon) - n_buy
+        ll += n_buy * math.log(n_buy / t_b) - n_buy
     if n_sell > 0:
-        ll += n_sell * math.log(n_sell / horizon) - n_sell
+        ll += n_sell * math.log(n_sell / t_s) - n_sell
     return ll
+
+
+def _project_grad(z: np.ndarray, g: np.ndarray, z_lo: np.ndarray, z_hi: np.ndarray) -> np.ndarray:
+    """Zero gradient coordinates that point strictly outside active box constraints."""
+    gp = g.copy()
+    for j in range(z.size):
+        if (z[j] <= z_lo[j] + 1e-12 and gp[j] > 0.0) or (z[j] >= z_hi[j] - 1e-12 and gp[j] < 0.0):
+            gp[j] = 0.0
+    return gp
 
 
 def _bfgs_minimize(
     obj_and_grad: Any,
     z0: np.ndarray,
     *,
+    z_lo: np.ndarray = _Z_LO,
+    z_hi: np.ndarray = _Z_HI,
     max_iter: int = 200,
     gtol: float = 1e-6,
 ) -> tuple[np.ndarray, float, np.ndarray, bool, int]:
-    """Damped BFGS optimizer with Armijo backtracking line search in pure NumPy."""
+    """Box-aware damped BFGS optimizer with Armijo backtracking line search in pure NumPy."""
     dim = z0.size
-    z = z0.astype(np.float64).copy()
+    z = np.clip(z0.astype(np.float64), z_lo, z_hi)
     f, g = obj_and_grad(z)
     h_inv = np.eye(dim, dtype=np.float64)
     converged = False
     n_iter = 0
     for step_idx in range(1, max_iter + 1):
         n_iter = step_idx
-        gnorm = float(np.linalg.norm(g, ord=np.inf))
+        gp = _project_grad(z, g, z_lo, z_hi)
+        gnorm = float(np.linalg.norm(gp, ord=np.inf))
         if gnorm < gtol:
             converged = True
+            g = gp
             break
 
-        p = -h_inv @ g
-        directional = float(np.dot(g, p))
+        p = -h_inv @ gp
+        # Zero descent components blocked by active box constraints
+        for j in range(dim):
+            if (z[j] <= z_lo[j] + 1e-12 and p[j] < 0.0) or (z[j] >= z_hi[j] - 1e-12 and p[j] > 0.0):
+                p[j] = 0.0
+        directional = float(np.dot(gp, p))
         if not math.isfinite(directional) or directional >= 0.0:
-            # Reset inverse Hessian if numerical drift breaks descent direction
             h_inv = np.eye(dim, dtype=np.float64)
-            p = -g
-            directional = float(np.dot(g, p))
+            p = -gp
+            directional = float(np.dot(gp, p))
             if directional >= 0.0:
+                converged = True
+                g = gp
                 break
 
-        # Cap extreme step norms to keep exp/sigmoid transforms well-conditioned
         p_norm = float(np.linalg.norm(p))
         if p_norm > 4.0:
             p = p * (4.0 / p_norm)
-            directional = float(np.dot(g, p))
+            directional = float(np.dot(gp, p))
 
-        # Armijo backtracking line search
+        # Armijo backtracking line search with box projection
         step = 1.0
         c1 = 1e-4
         accepted = False
         z_next = z
         f_next = f
         g_next = g
-        for _ in range(30):
-            cand = z + step * p
+        for _ in range(35):
+            cand = np.clip(z + step * p, z_lo, z_hi)
             f_c, g_c = obj_and_grad(cand)
-            if math.isfinite(f_c) and f_c <= f + c1 * step * directional:
+            actual_dir = float(np.dot(gp, cand - z))
+            if math.isfinite(f_c) and f_c <= f + c1 * actual_dir:
                 z_next, f_next, g_next = cand, f_c, g_c
                 accepted = True
                 break
             step *= 0.5
 
         if not accepted:
-            break
+            # Retry from steepest projected descent if stale curvature caused line-search failure
+            p_sd = -gp
+            p_sd_norm = float(np.linalg.norm(p_sd))
+            if p_sd_norm > 4.0:
+                p_sd = p_sd * (4.0 / p_sd_norm)
+            step = 1.0
+            for _ in range(35):
+                cand = np.clip(z + step * p_sd, z_lo, z_hi)
+                f_c, g_c = obj_and_grad(cand)
+                actual_dir = float(np.dot(gp, cand - z))
+                if math.isfinite(f_c) and f_c <= f + c1 * actual_dir:
+                    z_next, f_next, g_next = cand, f_c, g_c
+                    accepted = True
+                    h_inv = np.eye(dim, dtype=np.float64)
+                    break
+                step *= 0.5
+            if not accepted:
+                g = gp
+                break
 
         s_vec = z_next - z
         y_vec = g_next - g
@@ -361,17 +551,19 @@ def _bfgs_minimize(
 
         if f_drop < 1e-11 * (1.0 + abs(f)) and float(np.linalg.norm(s_vec)) < 1e-7:
             converged = True
+            g = _project_grad(z, g, z_lo, z_hi)
             break
 
-    return z, f, g, converged, n_iter
+    return z, f, _project_grad(z, g, z_lo, z_hi), converged, n_iter
 
 
 def fit_bivariate_hawkes_mle(
     events: list[tuple[float, int]],
     horizon: float,
     *,
+    dead_time_s: float = 0.0,
     beta_grid: tuple[float, ...] = (0.5, 2.0, 8.0, 30.0),
-    rho_grid: tuple[float, ...] = (0.35, 0.72),
+    rho_grid: tuple[float, ...] = (0.05, 0.35, 0.72),
     max_iter: int = 200,
 ) -> HawkesFitResult:
     """Fit bivariate exponential Hawkes MLE via multi-start analytical-gradient BFGS."""
@@ -380,7 +572,6 @@ def fit_bivariate_hawkes_mle(
     if len(events) < 5:
         raise ValueError(f"Need at least 5 events to fit Hawkes MLE, got {len(events)}.")
 
-    # Sort safely without altering strictly ordered input
     ordered = sorted(events, key=lambda x: x[0])
     times = np.fromiter((t for t, _ in ordered), dtype=np.float64, count=len(ordered))
     sides = np.fromiter((s for _, s in ordered), dtype=np.int8, count=len(ordered))
@@ -389,24 +580,25 @@ def fit_bivariate_hawkes_mle(
             f"Event timestamps [{times[0]:.4f}, {times[-1]:.4f}] outside [0, {horizon:.4f}]."
         )
     times = np.clip(times, 0.0, horizon)
+    ordered_clipped = list(zip(times.tolist(), sides.tolist(), strict=True))
 
     n_events = int(times.size)
     n_buy = int(np.sum(sides == BUY))
     n_sell = n_events - n_buy
-    rate_b = max(n_buy / horizon, 1e-4)
-    rate_s = max(n_sell / horizon, 1e-4)
-    ll_pois = poisson_log_likelihood(n_buy, n_sell, horizon)
+    act_b, act_s = active_observation_durations(ordered_clipped, horizon, dead_time_s=dead_time_s)
+    rate_b = max(n_buy / act_b, 1e-4)
+    rate_s = max(n_sell / act_s, 1e-4)
+    ll_pois = poisson_log_likelihood(n_buy, n_sell, horizon, active_buy_s=act_b, active_sell_s=act_s)
 
     def _neg_ll_and_grad_z(z: np.ndarray) -> tuple[float, np.ndarray]:
         mu_b, mu_s, alpha_s, alpha_c, beta, rho, phi = _unpack_unconstrained(z)
         ll, g_theta = hawkes_log_likelihood_and_grad(
-            times, sides, horizon, mu_b, mu_s, alpha_s, alpha_c, beta
+            times, sides, horizon, mu_b, mu_s, alpha_s, alpha_c, beta, dead_time_s=dead_time_s
         )
         if not math.isfinite(ll):
             return 1e300, np.zeros(5, dtype=np.float64)
 
         g_mub, g_mus, g_as, g_ac, g_beta = g_theta
-        # Exact chain rule wrt unconstrained coordinates z = (u_b, u_s, u_beta, u_rho, u_phi)
         du_b = g_mub * mu_b
         du_s = g_mus * mu_s
         du_beta = (g_beta + g_as * phi * rho + g_ac * (1.0 - phi) * rho) * beta
@@ -414,6 +606,10 @@ def fit_bivariate_hawkes_mle(
         du_phi = (g_as - g_ac) * rho * beta * phi * (1.0 - phi)
 
         grad_z = -np.array([du_b, du_s, du_beta, du_rho, du_phi], dtype=np.float64)
+        # Zero derivative on coordinates strictly outside the smooth clipping box
+        outside = (z < _Z_LO) | (z > _Z_HI)
+        if np.any(outside):
+            grad_z = np.where(outside, 0.0, grad_z)
         return -ll, grad_z
 
     best_ll = -math.inf
@@ -479,10 +675,13 @@ def fit_bivariate_hawkes_mle(
 def bivariate_compensator_increments(
     events: list[tuple[float, int]],
     params: HawkesParams,
+    *,
+    dead_time_s: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute exact total, buy-side, and sell-side time-rescaled compensator increments.
 
-    Under the true model starting from zero history, all three arrays are exact i.i.d. Exp(1).
+    Under the true model starting from zero history (and Type-I per-side refractory dead time
+    ``dead_time_s`` when > 0), all three arrays are exact i.i.d. Exp(1).
     """
     if not events:
         empty = np.empty(0, dtype=np.float64)
@@ -493,6 +692,27 @@ def bivariate_compensator_increments(
     a_s = params.alpha_self
     a_c = params.alpha_cross
     beta = params.beta
+    use_dt = dead_time_s > 0.0
+
+    def _int_side(
+        t_a: float, t_b: float, t_ref: float, r_b_ref: float, r_s_ref: float, is_buy: bool
+    ) -> float:
+        if t_b <= t_a:
+            return 0.0
+        dt0 = t_a - t_ref
+        dt = t_b - t_a
+        if dt0 > 0.0:
+            x0 = beta * dt0
+            dec0 = math.exp(-x0) if x0 < 700.0 else 0.0
+            rb0 = r_b_ref * dec0
+            rs0 = r_s_ref * dec0
+        else:
+            rb0, rs0 = r_b_ref, r_s_ref
+        x = beta * dt
+        fac = -math.expm1(-x) / beta if x < 700.0 else 1.0 / beta
+        if is_buy:
+            return mu_b * dt + (a_s * rb0 + a_c * rs0) * fac
+        return mu_s * dt + (a_c * rb0 + a_s * rs0) * fac
 
     inc_tot = np.empty(len(events), dtype=np.float64)
     inc_buy: list[float] = []
@@ -502,17 +722,31 @@ def bivariate_compensator_increments(
     acc_s = 0.0
     r_b = 0.0
     r_s = 0.0
+    pend_b = 0.0
+    pend_s = 0.0
     t_prev = 0.0
+    ready_b = 0.0
+    ready_s = 0.0
 
     for idx, (t_k, side) in enumerate(events):
         dt = t_k - t_prev
         if dt > 0.0:
+            r_b += pend_b
+            r_s += pend_s
+            pend_b = 0.0
+            pend_s = 0.0
+            if use_dt:
+                db = _int_side(max(t_prev, ready_b), t_k, t_prev, r_b, r_s, True)
+                ds = _int_side(max(t_prev, ready_s), t_k, t_prev, r_b, r_s, False)
+            else:
+                x = beta * dt
+                factor = -math.expm1(-x) / beta if x < 700.0 else 1.0 / beta
+                db = mu_b * dt + (a_s * r_b + a_c * r_s) * factor
+                ds = mu_s * dt + (a_c * r_b + a_s * r_s) * factor
             decay = math.exp(-beta * dt) if beta * dt < 700.0 else 0.0
-            factor = -math.expm1(-beta * dt) / beta if beta * dt < 700.0 else 1.0 / beta
-            db = mu_b * dt + (a_s * r_b + a_c * r_s) * factor
-            ds = mu_s * dt + (a_c * r_b + a_s * r_s) * factor
             r_b *= decay
             r_s *= decay
+            t_prev = t_k
         else:
             db = 0.0
             ds = 0.0
@@ -524,12 +758,15 @@ def bivariate_compensator_increments(
         if side == BUY:
             inc_buy.append(acc_b)
             acc_b = 0.0
-            r_b += 1.0
+            pend_b += 1.0
+            if use_dt:
+                ready_b = max(ready_b, t_k + dead_time_s)
         else:
             inc_sell.append(acc_s)
             acc_s = 0.0
-            r_s += 1.0
-        t_prev = t_k
+            pend_s += 1.0
+            if use_dt:
+                ready_s = max(ready_s, t_k + dead_time_s)
 
     return inc_tot, np.array(inc_buy, dtype=np.float64), np.array(inc_sell, dtype=np.float64)
 
@@ -583,26 +820,45 @@ def evaluate_goodness_of_fit(
     horizon: float,
     fit: HawkesFitResult,
     *,
+    dead_time_s: float = 0.0,
     acf_lags: tuple[int, ...] = (1, 2, 3, 5, 10),
     fano_bins_s: tuple[float, ...] = (1.0, 5.0, 10.0, 30.0),
     mc_replications: int = 40,
     seed: int = 20261218,
 ) -> dict[str, Any]:
     """Compare empirical tape against fitted bivariate Hawkes and rate-matched Poisson null."""
-    # 1. Time-rescaling theorem KS tests (fitted Hawkes vs Poisson null)
-    tot_h, buy_h, sell_h = bivariate_compensator_increments(events, fit.params)
-    ks_h_tot = ks_test_exp1(tot_h)
-    ks_h_buy = ks_test_exp1(buy_h)
-    ks_h_sell = ks_test_exp1(sell_h)
+    # 1. Exact time-rescaling theorem KS tests (fitted Hawkes vs dead-time-matched Poisson null)
+    tot_h, buy_h, sell_h = bivariate_compensator_increments(
+        events, fit.params, dead_time_s=dead_time_s
+    )
 
+    act_b, act_s = active_observation_durations(events, horizon, dead_time_s=dead_time_s)
     pois_params = HawkesParams(
-        mu_buy=max(fit.n_buy / horizon, 1e-6),
-        mu_sell=max(fit.n_sell / horizon, 1e-6),
+        mu_buy=max(fit.n_buy / act_b, 1e-6),
+        mu_sell=max(fit.n_sell / act_s, 1e-6),
         alpha_self=0.0,
         alpha_cross=0.0,
         beta=1.0,
     )
-    tot_p, buy_p, sell_p = bivariate_compensator_increments(events, pois_params)
+    tot_p, buy_p, sell_p = bivariate_compensator_increments(
+        events, pois_params, dead_time_s=dead_time_s
+    )
+
+    # When the tape is anchored at the first trade (t_0 == 0.0), the leading increment is a
+    # deterministic Palm-conditioning zero rather than an Exp(1) waiting time; drop it for KS/QQ.
+    if events and events[0][0] == 0.0:
+        tot_h = tot_h[1:]
+        tot_p = tot_p[1:]
+        if events[0][1] == BUY:
+            buy_h = buy_h[1:]
+            buy_p = buy_p[1:]
+        else:
+            sell_h = sell_h[1:]
+            sell_p = sell_p[1:]
+
+    ks_h_tot = ks_test_exp1(tot_h)
+    ks_h_buy = ks_test_exp1(buy_h)
+    ks_h_sell = ks_test_exp1(sell_h)
     ks_p_tot = ks_test_exp1(tot_p)
     ks_p_buy = ks_test_exp1(buy_p)
     ks_p_sell = ks_test_exp1(sell_p)
@@ -619,6 +875,7 @@ def evaluate_goodness_of_fit(
     emp_fano = {str(bw): fano_factor(emp_times, horizon, bw) for bw in fano_bins_s}
 
     # 3. Monte Carlo envelopes for Fitted Hawkes and Matched-Rate Poisson
+    #    (applying matching per-side dead-time coalescence when dead_time_s > 0)
     rng_h = random.Random(seed)
     rng_p = random.Random(seed + 10_000)
     proc_h = BivariateHawkesProcess(fit.params)
@@ -632,6 +889,9 @@ def evaluate_goodness_of_fit(
     for _ in range(mc_replications):
         sim_h = proc_h.simulate(horizon, rng_h, burn_in=20.0)
         sim_p = proc_p.simulate(horizon, rng_p, burn_in=0.0)
+        if dead_time_s > 0.0:
+            sim_h = coalesce_same_side_events(sim_h, dead_time_s)
+            sim_p = coalesce_same_side_events(sim_p, dead_time_s)
         th = [t for t, _ in sim_h]
         tp = [t for t, _ in sim_p]
         for lag in acf_lags:
@@ -750,20 +1010,27 @@ def coalesce_same_side_events(
     events: list[tuple[float, int]],
     window_s: float,
 ) -> list[tuple[float, int]]:
-    """Coalesce same-side aggressive events arriving within ``window_s`` into a single wave.
+    """Coalesce same-side aggressive events within per-side Type-I refractory ``window_s``.
 
-    On real matching engines (e.g., Deribit nanosecond timestamps), split child sweeps and
-    sub-millisecond colocation bursts create ultra-fast dt < 1 ms clusters that lie below a
-    maker's cancel/replace reaction latency. Coalescing same-side arrivals within ``window_s``
-    (e.g., 5 ms matching baseline maker latency) isolates actionable order-flow waves without
-    discarding cross-side interactions.
+    Tracks the last kept buy and sell timestamp independently so intervening opposite-side
+    prints do not defeat same-side wave coalescence. Paired with ``dead_time_s=window_s``
+    in ``fit_bivariate_hawkes_mle`` and ``bivariate_compensator_increments``, the resulting
+    likelihood and time-rescaled Exp(1) compensator are exact and free of dead-time bias.
     """
     if window_s <= 0.0 or not events:
         return list(events)
+    last_buy = -math.inf
+    last_sell = -math.inf
     out: list[tuple[float, int]] = []
     for t_ev, side in events:
-        if out and side == out[-1][1] and (t_ev - out[-1][0]) < window_s:
-            continue
+        if side == BUY:
+            if (t_ev - last_buy) < window_s:
+                continue
+            last_buy = t_ev
+        else:
+            if (t_ev - last_sell) < window_s:
+                continue
+            last_sell = t_ev
         out.append((t_ev, side))
     return out
 

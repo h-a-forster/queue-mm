@@ -188,3 +188,43 @@ def test_fill_queue_position_and_age_diagnostics_consistency() -> None:
     assert abs(w_mo5 - attr_det.markout_curve_ticks[5.0]) < 1e-11
 
 
+def test_fill_diagnostics_zero_post_fill_leakage_and_partial_fills() -> None:
+    """Multi-lot partial fills and sweeps must record strictly pre-trade queue, mid, and OBI state."""
+    from queue_mm.lob import IntegerTickLOB
+
+    lob = IntegerTickLOB(initial_mid_tick=10_000, tick_size=0.01, base_depth=10)
+    lob.place_or_replace_maker(ASK, 10_002, 3, time=1.0)
+    mid_pre = lob.mid_ticks
+    obi_pre, _ = lob.obi_and_microprice()
+
+    # Sweep 10 lots at 10001 + 12 bg lots at 10002 + 1 lot of maker's 3-lot quote at 10002
+    fills1 = lob.execute_market_order(
+        BID, 23, time=2.5, is_toxic_sweep=True, in_hawkes_burst=True, obi_before_trade=obi_pre
+    )
+    assert len(fills1) == 1
+    f1 = fills1[0]
+    assert f1.qty == 1
+    assert f1.mid_before_ticks == mid_pre
+    assert f1.obi_before_trade == obi_pre
+    assert f1.q_ahead_at_place == 12
+    assert f1.level_depth_at_place == 15
+    assert f1.q_ahead_before_trade == 12
+    assert f1.q_behind_at_fill == 0
+    assert f1.quote_age_s == pytest.approx(1.5)
+    assert lob.maker_ask is not None and lob.maker_ask.qty == 2 and lob.maker_ask.q_ahead == 0
+
+    # Follow-up trade fills remaining 2 lots from front of queue (q_ahead_before_trade == 0)
+    obi_pre2, _ = lob.obi_and_microprice()
+    fills2 = lob.execute_market_order(
+        BID, 2, time=3.0, is_toxic_sweep=False, in_hawkes_burst=False, obi_before_trade=obi_pre2
+    )
+    assert len(fills2) == 1
+    f2 = fills2[0]
+    assert f2.qty == 2
+    assert f2.q_ahead_before_trade == 0
+    assert f2.q_ahead_at_place == 12
+    assert f2.quote_age_s == pytest.approx(2.0)
+    assert lob.maker_ask is None
+    lob.assert_invariants()
+
+

@@ -103,9 +103,13 @@ def run_simulation(
 ) -> PathAttribution:
     """Run one complete continuous-time FIFO LOB session and return exact P&L attribution."""
     # Dedicated deterministic sub-streams preserve exact Common Random Numbers (CRN)
-    # across policies and latencies: exogenous arrivals, jump/sweep shocks, and fair-value
-    # diffusion never desynchronize due to endogenous maker actions or book maintenance.
+    # across policies, latencies, AND order-flow regimes (e.g., Hawkes vs Poisson or rho sweeps):
+    # background Hawkes flow, informed jumps/sweeps, LP book updates, fair-value diffusion,
+    # and book maintenance each draw from isolated streams so changing Hawkes parameters never
+    # desynchronizes jump/LP shocks.
     rng_exog = random.Random(seed)
+    rng_jumps = random.Random((seed ^ 0xD1B54A32D192ED03) & 0xFFFFFFFFFFFFFFFF)
+    rng_lp = random.Random((seed ^ 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF)
     rng_diff = random.Random((seed ^ 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF)
     rng_book = random.Random((seed ^ 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF)
     T = config.horizon_s
@@ -126,23 +130,25 @@ def run_simulation(
     if config.jump_rate_per_s > 0.0:
         tj = 0.0
         while True:
-            u = max(1e-15, rng_exog.random())
+            u = max(1e-15, rng_jumps.random())
             tj += -math.log(u) / config.jump_rate_per_s
             if tj >= T:
                 break
-            direction = BUY if rng_exog.random() < 0.5 else SELL
-            jump_mag = rng_exog.uniform(config.jump_size_min_ticks, config.jump_size_max_ticks)
-            n_children = rng_exog.randint(config.sweep_children_min, config.sweep_children_max)
+            direction = BUY if rng_jumps.random() < 0.5 else SELL
+            jump_mag = rng_jumps.uniform(config.jump_size_min_ticks, config.jump_size_max_ticks)
+            n_children = rng_jumps.randint(config.sweep_children_min, config.sweep_children_max)
             children: list[tuple[float, int, int]] = []
-            t_child = tj + rng_exog.uniform(0.008, 0.016)  # 8-16 ms initial informed sweep arrival
+            t_child = tj + rng_jumps.uniform(0.008, 0.016)  # 8-16 ms initial informed sweep arrival
             for child_idx in range(n_children):
                 if t_child >= T:
                     break
-                c_size = rng_exog.randint(config.sweep_child_size_min, config.sweep_child_size_max)
+                c_size = rng_jumps.randint(
+                    config.sweep_child_size_min, config.sweep_child_size_max
+                )
                 if child_idx == 0:
                     c_size = max(3, c_size // 2)
                 children.append((t_child, c_size, child_idx))
-                u_gap = max(1e-12, rng_exog.random())
+                u_gap = max(1e-12, rng_jumps.random())
                 t_child += -math.log(u_gap) * config.sweep_child_mean_gap_s
             jump_records.append((tj, direction, jump_mag, children))
 
@@ -151,13 +157,13 @@ def run_simulation(
     if config.lp_event_rate_per_s > 0.0:
         tl = 0.0
         while True:
-            u = max(1e-15, rng_exog.random())
+            u = max(1e-15, rng_lp.random())
             tl += -math.log(u) / config.lp_event_rate_per_s
             if tl >= T:
                 break
-            lp_side = BID if rng_exog.random() < 0.5 else ASK
-            lp_is_add = rng_exog.random() < 0.5
-            lp_qty = rng_exog.randint(2, 6)
+            lp_side = BID if rng_lp.random() < 0.5 else ASK
+            lp_is_add = rng_lp.random() < 0.5
+            lp_qty = rng_lp.randint(2, 6)
             lp_records.append((tl, lp_side, lp_is_add, lp_qty))
 
     # 4. Initialize priority queue of discrete events: (time, seq, etype, payload)

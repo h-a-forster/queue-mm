@@ -103,6 +103,142 @@ def test_ks_test_exp1_calibrated_and_rejects_non_exp() -> None:
     assert d_bad > 0.15 and p_bad < 1e-10
 
 
+def test_hawkes_ll_and_grad_exact_vs_naive_o_n2_including_simultaneous_ties() -> None:
+    """O(N) LL & grad must match strict t_j < t_i naive O(N^2) and be invariant to tie ordering."""
+    # Asymmetric parameters with simultaneous ties (dt == 0) across both same-side & opposite-side
+    times = np.array([0.0, 0.25, 0.25, 0.25, 0.8, 0.8, 1.5, 2.0], dtype=np.float64)
+    sides = np.array([BUY, BUY, SELL, BUY, SELL, SELL, BUY, SELL], dtype=np.int8)
+    horizon = 2.5
+    mu_b, mu_s, a_s, a_c, beta = 1.6, 0.9, 2.2, 0.55, 3.4
+
+    ll_fast, g_fast = hawkes_log_likelihood_and_grad(times, sides, horizon, mu_b, mu_s, a_s, a_c, beta)
+
+    # Independent strict-t_j < t_i naive O(N^2) reference
+    ll_sum = 0.0
+    g_mub = g_mus = g_as = g_ac = g_beta = 0.0
+    for i in range(len(times)):
+        ti, si = float(times[i]), int(sides[i])
+        rb = rs = drb = drs = 0.0
+        for j in range(len(times)):
+            tj = float(times[j])
+            if tj < ti:
+                dt = ti - tj
+                e = math.exp(-beta * dt)
+                if int(sides[j]) == BUY:
+                    rb += e
+                    drb += -dt * e
+                else:
+                    rs += e
+                    drs += -dt * e
+        if si == BUY:
+            lam = mu_b + a_s * rb + a_c * rs
+            ll_sum += math.log(lam)
+            g_mub += 1.0 / lam
+            g_as += rb / lam
+            g_ac += rs / lam
+            g_beta += (a_s * drb + a_c * drs) / lam
+        else:
+            lam = mu_s + a_c * rb + a_s * rs
+            ll_sum += math.log(lam)
+            g_mus += 1.0 / lam
+            g_as += rs / lam
+            g_ac += rb / lam
+            g_beta += (a_c * drb + a_s * drs) / lam
+
+    comp = (mu_b + mu_s) * horizon
+    dg_a = 0.0
+    dg_b = 0.0
+    for ti in times:
+        tau = horizon - float(ti)
+        x = beta * tau
+        g_i = (1.0 - math.exp(-x)) / beta
+        dg_i = (x * math.exp(-x) - (1.0 - math.exp(-x))) / (beta * beta)
+        comp += (a_s + a_c) * g_i
+        dg_a += g_i
+        dg_b += (a_s + a_c) * dg_i
+
+    ll_ref = ll_sum - comp
+    g_ref = np.array(
+        [g_mub - horizon, g_mus - horizon, g_as - dg_a, g_ac - dg_a, g_beta - dg_b],
+        dtype=np.float64,
+    )
+    assert abs(ll_fast - ll_ref) < 1e-12, f"LL mismatch on ties: {ll_fast} vs {ll_ref}"
+    assert float(np.max(np.abs(g_fast - g_ref))) < 1e-12, f"Grad mismatch on ties: {g_fast} vs {g_ref}"
+
+    # Reversing the order within the t=0.25 tie group (BUY, SELL, BUY -> SELL, BUY, BUY) must be invariant
+    sides_perm = np.array([BUY, SELL, BUY, BUY, SELL, SELL, BUY, SELL], dtype=np.int8)
+    ll_perm, g_perm = hawkes_log_likelihood_and_grad(
+        times, sides_perm, horizon, mu_b, mu_s, a_s, a_c, beta
+    )
+    assert abs(ll_perm - ll_fast) < 1e-12
+    assert float(np.max(np.abs(g_perm - g_fast))) < 1e-12
+
+
+def test_dead_time_hawkes_grad_mle_recovery_and_ks() -> None:
+    """Type-I per-side dead-time LL gradient matches FD, recovers unbiased beta, and passes Exp(1) KS."""
+    truth = HawkesParams(mu_buy=2.2, mu_sell=1.7, alpha_self=2.5, alpha_cross=0.7, beta=10.0)
+    dead_time_s = 0.005
+    raw_evs = BivariateHawkesProcess(truth).simulate(1200.0, random.Random(31415), burn_in=20.0)
+    coal_evs = coalesce_same_side_events(raw_evs, dead_time_s)
+
+    # 1. Exact central finite-difference gradient check on dead_time_s > 0
+    sub = coal_evs[:200]
+    sub_h = sub[-1][0] + 0.5
+    times = np.fromiter((t for t, _ in sub), dtype=np.float64, count=len(sub))
+    sides = np.fromiter((s for _, s in sub), dtype=np.int8, count=len(sub))
+    theta = np.array([2.0, 1.5, 2.1, 0.8, 8.5], dtype=np.float64)
+    _ll, grad = hawkes_log_likelihood_and_grad(
+        times, sides, sub_h, *theta, dead_time_s=dead_time_s
+    )
+    eps = 1e-6
+    fd = np.zeros(5, dtype=np.float64)
+    for j in range(5):
+        tp, tm = theta.copy(), theta.copy()
+        tp[j] += eps
+        tm[j] -= eps
+        fd[j] = (
+            hawkes_log_likelihood_and_grad(times, sides, sub_h, *tp, dead_time_s=dead_time_s)[0]
+            - hawkes_log_likelihood_and_grad(times, sides, sub_h, *tm, dead_time_s=dead_time_s)[0]
+        ) / (2.0 * eps)
+    rel_err = np.abs(grad - fd) / np.maximum(1.0, np.abs(fd))
+    assert float(np.max(rel_err)) < 1e-6, f"Dead-time grad mismatch: {grad} vs {fd}"
+
+    # 2. Unbiased MLE recovery & Exp(1) KS pass on dead-time-censored synthetic data
+    fit = fit_bivariate_hawkes_mle(coal_evs, 1200.0, dead_time_s=dead_time_s)
+    assert fit.converged
+    assert abs(fit.params.branching_ratio - truth.branching_ratio) < 0.05
+    assert abs(fit.params.beta - truth.beta) / truth.beta < 0.20
+    tot, buy, sell = bivariate_compensator_increments(coal_evs, fit.params, dead_time_s=dead_time_s)
+    assert ks_test_exp1(tot)[1] > 0.05
+    assert ks_test_exp1(buy)[1] > 0.05
+    assert ks_test_exp1(sell)[1] > 0.05
+
+
+def test_coalesce_per_side_across_intervening_opposite_and_t0_boundary_gof() -> None:
+    """Per-side coalescence must track buy/sell independently and GOF must exclude t0=0 anchor zero."""
+    evs = [(0.0, BUY), (0.001, SELL), (0.002, BUY), (0.004, SELL), (0.006, BUY), (0.012, SELL)]
+    waves = coalesce_same_side_events(evs, 0.005)
+    # Buy at 0.002 is < 5ms after Buy at 0.000 (even with Sell at 0.001 in between) -> coalesced!
+    # Sell at 0.004 is < 5ms after Sell at 0.001 -> coalesced!
+    assert waves == [(0.0, BUY), (0.001, SELL), (0.006, BUY), (0.012, SELL)]
+
+    # Verify BFGS converges cleanly on pure Poisson (boundary rho -> 0) and enforces rho < 0.995 on bursts
+    pois_evs = BivariateHawkesProcess(HawkesParams(2.0, 1.5, 0.0, 0.0, 1.0)).simulate(
+        300.0, random.Random(99)
+    )
+    fit_p = fit_bivariate_hawkes_mle(pois_evs, 300.0)
+    assert fit_p.converged, f"BFGS failed to converge on Poisson: gnorm={fit_p.grad_norm:.3e}"
+    assert fit_p.params.branching_ratio < 0.25
+
+    # Verify t_0 == 0.0 anchor does not leave a deterministic zero in GOF QQ quantiles
+    anchored = [(0.0, BUY)] + [(t + 0.05, s) for t, s in pois_evs[:80]]
+    h_anc = anchored[-1][0] + 0.1
+    fit_anc = fit_bivariate_hawkes_mle(anchored, h_anc)
+    gof_anc = evaluate_goodness_of_fit(anchored, h_anc, fit_anc, mc_replications=5, seed=1)
+    assert gof_anc["time_rescaling"]["hawkes"]["total"]["ks_stat"] < 0.25
+    assert gof_anc["time_rescaling"]["qq_exp1"]["hawkes_empirical"][0] > 0.0
+
+
 def test_deribit_trade_aggregation_and_coalescence() -> None:
     """Simultaneous fills with identical nanosecond starbase_timestamp & direction collapse to 1 order."""
     raw = [

@@ -40,8 +40,8 @@ def main() -> None:
     parser.add_argument(
         "--coalesce-ms",
         type=float,
-        default=5.0,
-        help="Same-side coalescence window (ms) for reaction-scale Hawkes fit.",
+        default=10.0,
+        help="Per-side Type-I refractory coalescence window (ms) for reaction-scale Hawkes fit.",
     )
     parser.add_argument(
         "--from-file",
@@ -89,29 +89,32 @@ def main() -> None:
             "order_book_end": capture["order_book_end"],
         }
 
-    # 1. Raw nanosecond matching-engine timescale fit
-    fit_raw = fit_bivariate_hawkes_mle(events_raw, horizon_s)
+    # 1. Raw nanosecond matching-engine timescale fit (dead_time_s = 0)
+    fit_raw = fit_bivariate_hawkes_mle(events_raw, horizon_s, dead_time_s=0.0)
     gof_raw = evaluate_goodness_of_fit(
         events_raw,
         horizon_s,
         fit_raw,
+        dead_time_s=0.0,
         mc_replications=args.mc_reps,
         seed=args.seed,
     )
 
-    # 2. Reaction-scale order-wave fit (coalescing sub-latency same-side matching bursts)
-    events_wave = coalesce_same_side_events(events_raw, args.coalesce_ms * 1e-3)
-    fit_wave = fit_bivariate_hawkes_mle(events_wave, horizon_s)
+    # 2. Reaction-scale order-wave fit with exact Type-I per-side refractory dead-time adjustment
+    dead_time_s = max(0.0, args.coalesce_ms * 1e-3)
+    events_wave = coalesce_same_side_events(events_raw, dead_time_s)
+    fit_wave = fit_bivariate_hawkes_mle(events_wave, horizon_s, dead_time_s=dead_time_s)
     gof_wave = evaluate_goodness_of_fit(
         events_wave,
         horizon_s,
         fit_wave,
+        dead_time_s=dead_time_s,
         mc_replications=args.mc_reps,
         seed=args.seed + 1,
     )
     elapsed = time.perf_counter() - t0
 
-    compact_events = [[round(t, 6), int(s)] for t, s in events_raw]
+    compact_events = [[round(t, 9), int(s)] for t, s in events_raw]
     payload: dict[str, Any] = {
         "source": "Deribit public REST API (get_last_trades_by_instrument_and_time + get_order_book)",
         "instrument": capture_meta["instrument"],

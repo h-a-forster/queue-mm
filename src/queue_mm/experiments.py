@@ -11,6 +11,7 @@ import json
 import math
 import os
 import random
+from collections.abc import Callable, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
@@ -437,8 +438,16 @@ def _summarize_fill_bucket(
     bucket: list[FillDiagnostic],
     total_fills: int,
     label: str,
+    *,
+    path_buckets: Sequence[Sequence[FillDiagnostic]] | None = None,
 ) -> dict[str, Any]:
-    """Compute volume-weighted markout, net edge, and toxicity stats for a fill bucket."""
+    """Compute volume-weighted markout, net edge, and toxicity stats for a fill bucket.
+
+    When ``path_buckets`` (per-path fill groups across ``M >= 2`` independent sessions) is
+    provided, 95% CIs use the exact path-clustered delta-method ratio estimator:
+        SE(R_hat) = (1 / W_bar) * sqrt(Var_m(Y_m - R_hat * W_m) / M),
+    robust to within-path overlapping markout windows and buy/sell hedging covariance.
+    """
     n = len(bucket)
     if n == 0:
         return {
@@ -464,28 +473,50 @@ def _summarize_fill_bucket(
         }
 
     qtys = np.array([f.qty for f in bucket], dtype=np.float64)
-    w = qtys / float(np.sum(qtys))
+    tot_vol = float(np.sum(qtys))
+    w = qtys / tot_vol
+    use_clustered = path_buckets is not None and len(path_buckets) >= 2
 
-    def _wmean_ci95(vals: np.ndarray) -> tuple[float, float]:
+    def _wmean_ci95(getter: Callable[[FillDiagnostic], float]) -> tuple[float, float]:
+        vals = np.array([getter(f) for f in bucket], dtype=np.float64)
         mean = float(np.dot(w, vals))
         if n <= 1:
             return mean, 0.0
+        if use_clustered:
+            assert path_buckets is not None
+            n_paths = len(path_buckets)
+            y_m = np.fromiter(
+                (sum(f.qty * getter(f) for f in pb) for pb in path_buckets),
+                dtype=np.float64,
+                count=n_paths,
+            )
+            w_m = np.fromiter(
+                (sum(f.qty for f in pb) for pb in path_buckets),
+                dtype=np.float64,
+                count=n_paths,
+            )
+            w_bar = float(np.mean(w_m))
+            if w_bar <= 0.0:
+                return mean, 0.0
+            resid = y_m - mean * w_m
+            se = math.sqrt(float(np.var(resid, ddof=1)) / n_paths) / w_bar
+            return mean, 1.96 * se
         var = float(np.dot(w, (vals - mean) ** 2))
-        n_eff = float((np.sum(qtys) ** 2) / np.sum(qtys * qtys))
+        n_eff = float((tot_vol * tot_vol) / np.sum(qtys * qtys))
         se = math.sqrt(var / max(n_eff, 1.0))
         return mean, 1.96 * se
 
-    mo1_m, mo1_ci = _wmean_ci95(np.array([f.markout_1s_ticks for f in bucket], dtype=np.float64))
-    mo5_m, mo5_ci = _wmean_ci95(np.array([f.markout_5s_ticks for f in bucket], dtype=np.float64))
-    mo30_m, mo30_ci = _wmean_ci95(np.array([f.markout_30s_ticks for f in bucket], dtype=np.float64))
-    net5_m, net5_ci = _wmean_ci95(np.array([f.net_edge_5s_ticks for f in bucket], dtype=np.float64))
-    gs_m, _ = _wmean_ci95(np.array([f.gross_spread_ticks for f in bucket], dtype=np.float64))
+    mo1_m, mo1_ci = _wmean_ci95(lambda f: f.markout_1s_ticks)
+    mo5_m, mo5_ci = _wmean_ci95(lambda f: f.markout_5s_ticks)
+    mo30_m, mo30_ci = _wmean_ci95(lambda f: f.markout_30s_ticks)
+    net5_m, net5_ci = _wmean_ci95(lambda f: f.net_edge_5s_ticks)
+    gs_m, _ = _wmean_ci95(lambda f: f.gross_spread_ticks)
 
     return {
         "label": label,
         "n_fills": n,
         "fill_share_pct": (100.0 * n / total_fills) if total_fills > 0 else 0.0,
-        "total_volume": int(np.sum(qtys)),
+        "total_volume": int(tot_vol),
         "mean_q_ahead_at_place": float(np.mean([f.q_ahead_at_place for f in bucket])),
         "mean_initial_queue_quantile": float(np.mean([f.initial_queue_quantile for f in bucket])),
         "mean_q_ahead_before_trade": float(np.mean([f.q_ahead_before_trade for f in bucket])),
@@ -508,56 +539,54 @@ def _summarize_fill_bucket(
     }
 
 
-def summarize_fill_queue_toxicity(fills: list[FillDiagnostic]) -> dict[str, Any]:
+def summarize_fill_queue_toxicity(
+    fills: Sequence[FillDiagnostic],
+    *,
+    path_fills: Sequence[Sequence[FillDiagnostic]] | None = None,
+) -> dict[str, Any]:
     """Condition post-fill 1s/5s/30s markouts and toxicity on queue position, quote age, and regime."""
-    n_tot = len(fills)
-    init_bins = [
-        ("Shallow (0-5)", [f for f in fills if f.q_ahead_at_place <= 5]),
-        ("Normal (6-11)", [f for f in fills if 6 <= f.q_ahead_at_place <= 11]),
-        ("Deep (12-15)", [f for f in fills if 12 <= f.q_ahead_at_place <= 15]),
-        ("Very Deep (16+)", [f for f in fills if f.q_ahead_at_place >= 16]),
-    ]
-    age_bins = [
-        ("Fresh (<0.25s)", [f for f in fills if f.quote_age_s < 0.25]),
-        ("Young (0.25-1s)", [f for f in fills if 0.25 <= f.quote_age_s < 1.0]),
-        ("Seasoned (1-3s)", [f for f in fills if 1.0 <= f.quote_age_s < 3.0]),
-        ("Stale (3s+)", [f for f in fills if f.quote_age_s >= 3.0]),
-    ]
-    live_bins = [
-        ("Front (0)", [f for f in fills if f.q_ahead_before_trade == 0]),
-        ("Near (1-3)", [f for f in fills if 1 <= f.q_ahead_before_trade <= 3]),
-        ("Mid (4-7)", [f for f in fills if 4 <= f.q_ahead_before_trade <= 7]),
-        ("Back (8+)", [f for f in fills if f.q_ahead_before_trade >= 8]),
-    ]
+    flat_fills = list(fills)
+    n_tot = len(flat_fills)
 
     def _is_stressed(f: FillDiagnostic) -> bool:
         return f.in_hawkes_burst or (f.side * f.obi_before_trade < -0.25)
 
-    regime_bins = [
-        (
-            "Front | Calm",
-            [f for f in fills if f.q_ahead_before_trade <= 1 and not _is_stressed(f)],
-        ),
-        (
-            "Front | Stressed",
-            [f for f in fills if f.q_ahead_before_trade <= 1 and _is_stressed(f)],
-        ),
-        (
-            "Back | Calm",
-            [f for f in fills if f.q_ahead_before_trade >= 4 and not _is_stressed(f)],
-        ),
-        (
-            "Back | Stressed",
-            [f for f in fills if f.q_ahead_before_trade >= 4 and _is_stressed(f)],
-        ),
+    def _make_bucket(label: str, pred: Callable[[FillDiagnostic], bool]) -> dict[str, Any]:
+        b = [f for f in flat_fills if pred(f)]
+        pb = [[f for f in pf if pred(f)] for pf in path_fills] if path_fills is not None else None
+        return _summarize_fill_bucket(b, n_tot, label, path_buckets=pb)
+
+    init_specs: list[tuple[str, Callable[[FillDiagnostic], bool]]] = [
+        ("Shallow (0-5)", lambda f: f.q_ahead_at_place <= 5),
+        ("Normal (6-11)", lambda f: 6 <= f.q_ahead_at_place <= 11),
+        ("Deep (12-15)", lambda f: 12 <= f.q_ahead_at_place <= 15),
+        ("Very Deep (16+)", lambda f: f.q_ahead_at_place >= 16),
+    ]
+    age_specs: list[tuple[str, Callable[[FillDiagnostic], bool]]] = [
+        ("Fresh (<0.25s)", lambda f: f.quote_age_s < 0.25),
+        ("Young (0.25-1s)", lambda f: 0.25 <= f.quote_age_s < 1.0),
+        ("Seasoned (1-3s)", lambda f: 1.0 <= f.quote_age_s < 3.0),
+        ("Stale (3s+)", lambda f: f.quote_age_s >= 3.0),
+    ]
+    live_specs: list[tuple[str, Callable[[FillDiagnostic], bool]]] = [
+        ("Front (0)", lambda f: f.q_ahead_before_trade == 0),
+        ("Near (1-3)", lambda f: 1 <= f.q_ahead_before_trade <= 3),
+        ("Mid (4-7)", lambda f: 4 <= f.q_ahead_before_trade <= 7),
+        ("Back (8+)", lambda f: f.q_ahead_before_trade >= 8),
+    ]
+    regime_specs: list[tuple[str, Callable[[FillDiagnostic], bool]]] = [
+        ("Front | Calm", lambda f: f.q_ahead_before_trade <= 1 and not _is_stressed(f)),
+        ("Front | Stressed", lambda f: f.q_ahead_before_trade <= 1 and _is_stressed(f)),
+        ("Back | Calm", lambda f: f.q_ahead_before_trade >= 4 and not _is_stressed(f)),
+        ("Back | Stressed", lambda f: f.q_ahead_before_trade >= 4 and _is_stressed(f)),
     ]
 
     return {
-        "overall": _summarize_fill_bucket(fills, n_tot, "All Fills"),
-        "by_initial_q_ahead": [_summarize_fill_bucket(b, n_tot, lbl) for lbl, b in init_bins],
-        "by_quote_age": [_summarize_fill_bucket(b, n_tot, lbl) for lbl, b in age_bins],
-        "by_live_q_ahead": [_summarize_fill_bucket(b, n_tot, lbl) for lbl, b in live_bins],
-        "by_queue_x_regime": [_summarize_fill_bucket(b, n_tot, lbl) for lbl, b in regime_bins],
+        "overall": _summarize_fill_bucket(flat_fills, n_tot, "All Fills", path_buckets=path_fills),
+        "by_initial_q_ahead": [_make_bucket(lbl, pred) for lbl, pred in init_specs],
+        "by_quote_age": [_make_bucket(lbl, pred) for lbl, pred in age_specs],
+        "by_live_q_ahead": [_make_bucket(lbl, pred) for lbl, pred in live_specs],
+        "by_queue_x_regime": [_make_bucket(lbl, pred) for lbl, pred in regime_specs],
     }
 
 
@@ -585,12 +614,11 @@ def run_exp6_queue_toxicity_paradox(
                 record_fill_details=True,
             )
             path_summary = summarize_paths(attrs)
-            all_fills: list[FillDiagnostic] = []
-            for a in attrs:
-                all_fills.extend(a.fill_diagnostics)
+            path_fills = [a.fill_diagnostics for a in attrs]
+            all_fills: list[FillDiagnostic] = [fd for pf in path_fills for fd in pf]
             policies_out[pname] = {
                 "path_summary": path_summary,
-                "queue_toxicity": summarize_fill_queue_toxicity(all_fills),
+                "queue_toxicity": summarize_fill_queue_toxicity(all_fills, path_fills=path_fills),
             }
     finally:
         if pool_cm is not None:
