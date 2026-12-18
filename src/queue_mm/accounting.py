@@ -1,0 +1,212 @@
+"""Exact P&L and post-fill markout attribution with strict < 1e-12 conservation.
+
+For any fill k with direction s_k in {+1, -1}, quantity q_k > 0, execution price p_k,
+pre-trade reference mid m_k, fee f_k, terminal mid m_T, and post-fill horizon tau:
+
+    m_T - p_k = (m_k - p_k) + (m_k^(tau) - m_k) + (m_T - m_k^(tau))
+
+where m_k^(tau) = m(min(t_k + tau, T)). Summing s_k * q_k * (m_T - p_k) - f_k over all fills yields:
+
+    Exact Total P&L = Gross Spread Capture
+                    + Adverse Selection (Markout at tau)
+                    + Inventory Drift MTM (post-tau to T)
+                    + Net Fees / Rebates
+
+which holds identically to floating-point machine precision (< 1e-12) on 100% of paths
+and for every horizon tau in {1s, 5s, 30s}.
+"""
+
+from __future__ import annotations
+
+import math
+from bisect import bisect_right
+from dataclasses import dataclass
+
+from queue_mm.lob import FillEvent
+
+DEFAULT_MARKOUT_HORIZONS: tuple[float, ...] = (0.0, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0)
+CANONICAL_HORIZONS: tuple[float, ...] = (1.0, 5.0, 30.0)
+
+
+@dataclass(frozen=True, slots=True)
+class HorizonDecomposition:
+    """Exact 4-term P&L decomposition at a given markout horizon ``tau`` (in dollars)."""
+
+    horizon_s: float
+    gross_spread: float
+    adverse_selection: float
+    inventory_drift_mtm: float
+    net_fees: float
+    reconstructed_pnl: float
+    exact_total_pnl: float
+    conservation_error: float
+
+
+@dataclass(frozen=True, slots=True)
+class PathAttribution:
+    """Complete exact P&L, markout curve, and risk attribution for a single simulated path."""
+
+    exact_total_pnl: float
+    final_cash: float
+    final_inventory: int
+    terminal_mid: float
+    total_fills: int
+    total_volume: int
+    benign_volume: int
+    toxic_volume: int
+    # Canonical 5s decomposition (convenience top-level fields)
+    gross_spread: float
+    adverse_selection_1s: float
+    adverse_selection_5s: float
+    adverse_selection_30s: float
+    inventory_drift_mtm_5s: float
+    net_fees: float
+    max_conservation_error: float
+    # Full per-horizon decompositions for canonical horizons (1s, 5s, 30s)
+    decompositions: dict[float, HorizonDecomposition]
+    # Volume-weighted markout curve in TICKS at each horizon in DEFAULT_MARKOUT_HORIZONS
+    markout_curve_ticks: dict[float, float]
+    gross_spread_per_lot_ticks: float
+    # Inventory & queue diagnostics
+    inventory_std: float
+    max_abs_inventory: int
+    cancel_replace_count: int
+    queue_resets_same_price: int
+
+
+def mid_price_at(mid_times: list[float], mid_prices: list[float], query_time: float) -> float:
+    """Exact right-continuous lookup of LOB mid-price at ``query_time``."""
+    idx = bisect_right(mid_times, query_time) - 1
+    if idx < 0:
+        return mid_prices[0]
+    return mid_prices[idx]
+
+
+def compute_path_attribution(
+    fills: list[FillEvent],
+    mid_times: list[float],
+    mid_prices: list[float],
+    horizon_T: float,
+    tick_size: float,
+    *,
+    inventory_std: float,
+    max_abs_inventory: int,
+    cancel_replace_count: int,
+    queue_resets_same_price: int,
+    markout_horizons: tuple[float, ...] = DEFAULT_MARKOUT_HORIZONS,
+    conservation_tol: float = 1e-12,
+) -> PathAttribution:
+    """Compute exact P&L decomposition and post-fill markout curves, asserting conservation."""
+    if not mid_times or len(mid_times) != len(mid_prices):
+        raise ValueError("mid_times and mid_prices must be non-empty and of equal length.")
+
+    terminal_mid = mid_prices[-1]
+
+    # Exact ledger accounting using Shewchuk full-precision summation (math.fsum)
+    # to eliminate floating-point cancellation when cash sums large ~$100 notional fills.
+    cash_terms: list[float] = []
+    spread_terms: list[float] = []
+    fee_terms: list[float] = []
+    inventory = 0
+    total_volume = 0
+    benign_volume = 0
+    toxic_volume = 0
+
+    for f in fills:
+        signed_q = f.side * f.qty
+        cash_terms.append(-signed_q * f.price)
+        cash_terms.append(-f.fee)
+        inventory += signed_q
+        total_volume += f.qty
+        if f.is_toxic_sweep:
+            toxic_volume += f.qty
+        else:
+            benign_volume += f.qty
+        spread_terms.append(signed_q * (f.mid_before - f.price))
+        fee_terms.append(-f.fee)
+
+    cash = math.fsum(cash_terms)
+    gross_spread = math.fsum(spread_terms)
+    net_fees = math.fsum(fee_terms)
+    exact_total_pnl = math.fsum((*cash_terms, inventory * terminal_mid))
+
+    # Exact decomposition across canonical horizons (1s, 5s, 30s)
+    decompositions: dict[float, HorizonDecomposition] = {}
+    max_err = 0.0
+    for tau in CANONICAL_HORIZONS:
+        adv_terms: list[float] = []
+        drift_terms: list[float] = []
+        for f in fills:
+            signed_q = f.side * f.qty
+            t_mark = f.time + tau
+            if t_mark > horizon_T:
+                t_mark = horizon_T
+            m_tau = mid_price_at(mid_times, mid_prices, t_mark)
+            adv_terms.append(signed_q * (m_tau - f.mid_before))
+            drift_terms.append(signed_q * (terminal_mid - m_tau))
+
+        adv = math.fsum(adv_terms)
+        drift = math.fsum(drift_terms)
+        reconstructed = math.fsum((gross_spread, adv, drift, net_fees))
+        err = abs(reconstructed - exact_total_pnl)
+        if err > max_err:
+            max_err = err
+        if err > conservation_tol:
+            raise AssertionError(
+                f"P&L conservation violated at tau={tau}s: "
+                f"reconstructed={reconstructed:.15f}, exact={exact_total_pnl:.15f}, err={err:.3e}"
+            )
+        decompositions[tau] = HorizonDecomposition(
+            horizon_s=tau,
+            gross_spread=gross_spread,
+            adverse_selection=adv,
+            inventory_drift_mtm=drift,
+            net_fees=net_fees,
+            reconstructed_pnl=reconstructed,
+            exact_total_pnl=exact_total_pnl,
+            conservation_error=err,
+        )
+
+    # Full volume-weighted post-fill markout curve in ticks
+    markout_curve_ticks: dict[float, float] = {}
+    if total_volume > 0:
+        inv_vol_tick = 1.0 / (total_volume * tick_size)
+        for tau in markout_horizons:
+            total_mo = 0.0
+            for f in fills:
+                t_mark = f.time + tau
+                if t_mark > horizon_T:
+                    t_mark = horizon_T
+                m_tau = mid_price_at(mid_times, mid_prices, t_mark)
+                total_mo += f.side * f.qty * (m_tau - f.mid_before)
+            markout_curve_ticks[tau] = total_mo * inv_vol_tick
+        gross_spread_per_lot_ticks = gross_spread * inv_vol_tick
+    else:
+        for tau in markout_horizons:
+            markout_curve_ticks[tau] = 0.0
+        gross_spread_per_lot_ticks = 0.0
+
+    return PathAttribution(
+        exact_total_pnl=exact_total_pnl,
+        final_cash=cash,
+        final_inventory=inventory,
+        terminal_mid=terminal_mid,
+        total_fills=len(fills),
+        total_volume=total_volume,
+        benign_volume=benign_volume,
+        toxic_volume=toxic_volume,
+        gross_spread=gross_spread,
+        adverse_selection_1s=decompositions[1.0].adverse_selection,
+        adverse_selection_5s=decompositions[5.0].adverse_selection,
+        adverse_selection_30s=decompositions[30.0].adverse_selection,
+        inventory_drift_mtm_5s=decompositions[5.0].inventory_drift_mtm,
+        net_fees=net_fees,
+        max_conservation_error=max_err,
+        decompositions=decompositions,
+        markout_curve_ticks=markout_curve_ticks,
+        gross_spread_per_lot_ticks=gross_spread_per_lot_ticks,
+        inventory_std=inventory_std,
+        max_abs_inventory=max_abs_inventory,
+        cancel_replace_count=cancel_replace_count,
+        queue_resets_same_price=queue_resets_same_price,
+    )

@@ -1,0 +1,669 @@
+"""Integer-tick multi-level FIFO Price-Time Priority Limit Order Book.
+
+Explicitly tracks ``q_ahead`` and ``q_behind`` for resting maker orders so that:
+- Passive queue priority is earned by resting untouched while ahead volume trades or cancels.
+- Cancelling and re-quoting (even at the exact same tick) resets the order to the back of the queue.
+- Aggressive market orders sweep levels strictly in price-time priority (ahead -> maker -> behind).
+"""
+
+from __future__ import annotations
+
+import math
+import random
+from dataclasses import dataclass
+
+BID: int = 1
+ASK: int = -1
+
+
+def _sample_binomial(n: int, p: float, rng: random.Random) -> int:
+    """Fast exact scalar Binomial(n, p) sampler using stdlib RNG."""
+    if n <= 0 or p <= 0.0:
+        return 0
+    if p >= 1.0:
+        return n
+    if n <= 32:
+        # Direct Bernoulli trials are fastest for typical LOB cancellation sizes.
+        count = 0
+        for _ in range(n):
+            if rng.random() < p:
+                count += 1
+        return count
+    # Normal approximation fallback for very large cancellations, clamped to [0, n].
+    mean = n * p
+    std = math.sqrt(n * p * (1.0 - p))
+    val = int(round(rng.gauss(mean, std)))
+    return max(0, min(n, val))
+
+
+@dataclass(slots=True)
+class RestingOrder:
+    """A maker's single resting passive limit order with exact FIFO queue state."""
+
+    order_id: int
+    side: int  # BID (+1) or ASK (-1)
+    price: int  # integer tick
+    qty: int
+    q_ahead: int
+    q_behind: int
+    placed_time: float
+    initial_q_ahead: int
+
+    @property
+    def queue_fraction(self) -> float:
+        """Fraction of total volume at this level strictly ahead of the maker (0 = front)."""
+        total = self.q_ahead + self.qty + self.q_behind
+        if total <= 0:
+            return 0.0
+        return self.q_ahead / total
+
+
+@dataclass(frozen=True, slots=True)
+class RestingOrderView:
+    """Read-only snapshot of a resting maker order exposed to quoting policies."""
+
+    side: int
+    price: int
+    qty: int
+    q_ahead: int
+    q_behind: int
+    placed_time: float
+
+    @property
+    def queue_fraction(self) -> float:
+        total = self.q_ahead + self.qty + self.q_behind
+        return self.q_ahead / total if total > 0 else 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class FillEvent:
+    """Immutable record of a maker fill (passive maker or crossing taker)."""
+
+    time: float
+    side: int  # +1 if maker bought, -1 if maker sold
+    price_tick: int
+    price: float  # dollars = price_tick * tick_size
+    qty: int
+    mid_before_ticks: float
+    mid_before: float  # dollars = mid_before_ticks * tick_size
+    is_maker: bool
+    fee: float  # dollars: positive = paid, negative = rebate earned
+    is_toxic_sweep: bool = False
+    q_ahead_at_place: int = 0
+
+
+class IntegerTickLOB:
+    """Multi-level integer-tick FIFO LOB with exact maker queue-position tracking.
+
+    Invariant:
+        For each active maker order at ``(side, p)``,
+        ``order.q_ahead + order.q_behind == bg_book.get(p, 0)``.
+    """
+
+    def __init__(
+        self,
+        initial_mid_tick: int = 10_000,
+        tick_size: float = 0.01,
+        num_levels: int = 6,
+        base_depth: int = 14,
+        maker_fee: float = -0.0005,
+        taker_fee: float = 0.0030,
+    ) -> None:
+        self.tick_size = float(tick_size)
+        self.num_levels = int(num_levels)
+        self.base_depth = int(base_depth)
+        self.maker_fee = float(maker_fee)
+        self.taker_fee = float(taker_fee)
+
+        self.bg_bids: dict[int, int] = {}
+        self.bg_asks: dict[int, int] = {}
+        self.maker_bid: RestingOrder | None = None
+        self.maker_ask: RestingOrder | None = None
+
+        self._next_order_id = 1
+        self.cancel_replace_count = 0
+        self.cancel_count = 0
+        self.queue_resets_same_price = 0
+
+        # Initialize symmetric book with 1-tick spread: best_bid = initial_mid_tick, best_ask = +1
+        for lvl in range(self.num_levels):
+            depth = self.base_depth + 2 * lvl
+            self.bg_bids[initial_mid_tick - lvl] = depth
+            self.bg_asks[initial_mid_tick + 1 + lvl] = depth
+
+    # ------------------------------------------------------------------
+    # Book views & invariants
+    # ------------------------------------------------------------------
+    @property
+    def best_bid(self) -> int:
+        best = max(self.bg_bids) if self.bg_bids else -10**9
+        if self.maker_bid is not None and self.maker_bid.price > best:
+            best = self.maker_bid.price
+        return best
+
+    @property
+    def best_ask(self) -> int:
+        best = min(self.bg_asks) if self.bg_asks else 10**9
+        if self.maker_ask is not None and self.maker_ask.price < best:
+            best = self.maker_ask.price
+        return best
+
+    @property
+    def spread_ticks(self) -> int:
+        return self.best_ask - self.best_bid
+
+    @property
+    def mid_ticks(self) -> float:
+        return 0.5 * (self.best_bid + self.best_ask)
+
+    @property
+    def mid_price(self) -> float:
+        return self.mid_ticks * self.tick_size
+
+    def level_depth(self, side: int, price: int) -> int:
+        """Total displayed quantity (background + maker) at ``(side, price)``."""
+        if side == BID:
+            qty = self.bg_bids.get(price, 0)
+            if self.maker_bid is not None and self.maker_bid.price == price:
+                qty += self.maker_bid.qty
+            return qty
+        qty = self.bg_asks.get(price, 0)
+        if self.maker_ask is not None and self.maker_ask.price == price:
+            qty += self.maker_ask.qty
+        return qty
+
+    def top_depths(self) -> tuple[int, int]:
+        """Top-of-book total quantities ``(bid_depth, ask_depth)``."""
+        return self.level_depth(BID, self.best_bid), self.level_depth(ASK, self.best_ask)
+
+    def obi_and_microprice(self) -> tuple[float, float]:
+        """Compute top-of-book Order Book Imbalance and weighted microprice (in ticks)."""
+        bb = self.best_bid
+        ba = self.best_ask
+        qb = self.level_depth(BID, bb)
+        qa = self.level_depth(ASK, ba)
+        tot = qb + qa
+        if tot <= 0:
+            return 0.0, 0.5 * (bb + ba)
+        obi = (qb - qa) / tot
+        microprice = (bb * qa + ba * qb) / tot
+        return obi, microprice
+
+    def maker_view(self, side: int) -> RestingOrderView | None:
+        order = self.maker_bid if side == BID else self.maker_ask
+        if order is None:
+            return None
+        return RestingOrderView(
+            side=order.side,
+            price=order.price,
+            qty=order.qty,
+            q_ahead=order.q_ahead,
+            q_behind=order.q_behind,
+            placed_time=order.placed_time,
+        )
+
+    def assert_invariants(self) -> None:
+        """Assert exact FIFO queue-accounting and non-crossed book invariants."""
+        bb = self.best_bid
+        ba = self.best_ask
+        assert bb < ba, f"Crossed book: best_bid={bb} >= best_ask={ba}"
+        for p, v in self.bg_bids.items():
+            assert v > 0, f"Non-positive bg_bids[{p}]={v}"
+        for p, v in self.bg_asks.items():
+            assert v > 0, f"Non-positive bg_asks[{p}]={v}"
+        if self.maker_bid is not None:
+            o = self.maker_bid
+            assert o.qty > 0 and o.q_ahead >= 0 and o.q_behind >= 0
+            bg = self.bg_bids.get(o.price, 0)
+            assert o.q_ahead + o.q_behind == bg, (
+                f"Bid queue invariant broken: {o.q_ahead}+{o.q_behind} != {bg}"
+            )
+        if self.maker_ask is not None:
+            o = self.maker_ask
+            assert o.qty > 0 and o.q_ahead >= 0 and o.q_behind >= 0
+            bg = self.bg_asks.get(o.price, 0)
+            assert o.q_ahead + o.q_behind == bg, (
+                f"Ask queue invariant broken: {o.q_ahead}+{o.q_behind} != {bg}"
+            )
+
+    # ------------------------------------------------------------------
+    # Maker order operations
+    # ------------------------------------------------------------------
+    def cancel_maker(self, side: int) -> bool:
+        """Cancel maker's resting order on ``side``. Returns True if an order was active."""
+        if side == BID:
+            if self.maker_bid is None:
+                return False
+            self.maker_bid = None
+            self.cancel_count += 1
+            return True
+        if self.maker_ask is None:
+            return False
+        self.maker_ask = None
+        self.cancel_count += 1
+        return True
+
+    def place_or_replace_maker(
+        self,
+        side: int,
+        price: int | None,
+        qty: int,
+        time: float,
+        *,
+        force_replace: bool = False,
+        post_only: bool = True,
+    ) -> list[FillEvent]:
+        """Place, keep, cancel, or cancel/replace the maker's quote on ``side``.
+
+        - If ``price is None`` or ``qty <= 0``, cancels the existing quote on ``side``.
+        - If an existing quote is already at ``(price, qty)`` and ``not force_replace``,
+          keeps the quote untouched and preserves its exact ``q_ahead`` / ``q_behind``.
+        - Otherwise cancels the old order and inserts the new order at the **back** of the
+          queue at ``price`` (``q_ahead = bg_qty(price), q_behind = 0``).
+        - If ``post_only=True`` and ``price`` would cross the opposite best quote, clamps
+          ``price`` to remain strictly passive (1 tick inside the opposite best).
+        - If ``post_only=False`` and ``price`` crosses, executes immediately as a taker.
+        """
+        existing = self.maker_bid if side == BID else self.maker_ask
+
+        if price is None or qty <= 0:
+            self.cancel_maker(side)
+            return []
+
+        if post_only:
+            if side == BID:
+                ba = self.best_ask
+                if price >= ba:
+                    price = ba - 1
+            else:
+                bb = self.best_bid
+                if price <= bb:
+                    price = bb + 1
+
+        # Preserve queue priority if identical and not forced to cancel/replace
+        if (
+            existing is not None
+            and not force_replace
+            and existing.price == price
+            and existing.qty == qty
+        ):
+            return []
+
+        if existing is not None:
+            self.cancel_replace_count += 1
+            if existing.price == price:
+                self.queue_resets_same_price += 1
+            if side == BID:
+                self.maker_bid = None
+            else:
+                self.maker_ask = None
+
+        fills: list[FillEvent] = []
+        rem_qty = int(qty)
+
+        # Handle immediate crossing when post_only=False
+        if not post_only:
+            if side == BID:
+                while rem_qty > 0 and self.bg_asks:
+                    ba = min(self.bg_asks)
+                    if price < ba:
+                        break
+                    mid_b = self.mid_ticks
+                    avail = self.bg_asks[ba]
+                    exec_q = min(rem_qty, avail)
+                    if exec_q == avail:
+                        del self.bg_asks[ba]
+                    else:
+                        self.bg_asks[ba] = avail - exec_q
+                    rem_qty -= exec_q
+                    fills.append(
+                        FillEvent(
+                            time=time,
+                            side=BID,
+                            price_tick=ba,
+                            price=ba * self.tick_size,
+                            qty=exec_q,
+                            mid_before_ticks=mid_b,
+                            mid_before=mid_b * self.tick_size,
+                            is_maker=False,
+                            fee=exec_q * self.taker_fee,
+                        )
+                    )
+                self._ensure_side_liquidity(ASK, price + 1)
+            else:
+                while rem_qty > 0 and self.bg_bids:
+                    bb = max(self.bg_bids)
+                    if price > bb:
+                        break
+                    mid_b = self.mid_ticks
+                    avail = self.bg_bids[bb]
+                    exec_q = min(rem_qty, avail)
+                    if exec_q == avail:
+                        del self.bg_bids[bb]
+                    else:
+                        self.bg_bids[bb] = avail - exec_q
+                    rem_qty -= exec_q
+                    fills.append(
+                        FillEvent(
+                            time=time,
+                            side=ASK,
+                            price_tick=bb,
+                            price=bb * self.tick_size,
+                            qty=exec_q,
+                            mid_before_ticks=mid_b,
+                            mid_before=mid_b * self.tick_size,
+                            is_maker=False,
+                            fee=exec_q * self.taker_fee,
+                        )
+                    )
+                self._ensure_side_liquidity(BID, price - 1)
+
+        if rem_qty > 0:
+            bg_book = self.bg_bids if side == BID else self.bg_asks
+            q_ahead = bg_book.get(price, 0)
+            order = RestingOrder(
+                order_id=self._next_order_id,
+                side=side,
+                price=price,
+                qty=rem_qty,
+                q_ahead=q_ahead,
+                q_behind=0,
+                placed_time=time,
+                initial_q_ahead=q_ahead,
+            )
+            self._next_order_id += 1
+            if side == BID:
+                self.maker_bid = order
+            else:
+                self.maker_ask = order
+
+        return fills
+
+    # ------------------------------------------------------------------
+    # Background LP & aggressive market order operations
+    # ------------------------------------------------------------------
+    def add_background_limit(self, side: int, price: int, qty: int) -> bool:
+        """Add background LP passive volume at the back of the queue at ``(side, price)``."""
+        if qty <= 0:
+            return False
+        if side == BID:
+            if price >= self.best_ask:
+                return False
+            self.bg_bids[price] = self.bg_bids.get(price, 0) + qty
+            if self.maker_bid is not None and self.maker_bid.price == price:
+                self.maker_bid.q_behind += qty
+            return True
+        if price <= self.best_bid:
+            return False
+        self.bg_asks[price] = self.bg_asks.get(price, 0) + qty
+        if self.maker_ask is not None and self.maker_ask.price == price:
+            self.maker_ask.q_behind += qty
+        return True
+
+    def cancel_background_limit(
+        self,
+        side: int,
+        price: int,
+        qty: int,
+        rng: random.Random,
+        *,
+        front_bias: float = 0.0,
+    ) -> int:
+        """Cancel up to ``qty`` units of background volume at ``(side, price)``.
+
+        When a maker rests at ``price``, cancelled units are split across ``q_ahead`` and
+        ``q_behind`` proportionally (with optional ``front_bias`` during fast stale-quote pulls).
+        """
+        if qty <= 0:
+            return 0
+        bg_book = self.bg_bids if side == BID else self.bg_asks
+        bg = bg_book.get(price, 0)
+        if bg <= 0:
+            return 0
+        cancel_qty = min(qty, bg)
+
+        maker = self.maker_bid if side == BID else self.maker_ask
+        if maker is not None and maker.price == price:
+            if maker.q_ahead == 0:
+                c_ahead = 0
+            elif maker.q_behind == 0:
+                c_ahead = cancel_qty
+            else:
+                p_ahead = maker.q_ahead / bg
+                if front_bias > 0.0:
+                    p_ahead = min(1.0, p_ahead + front_bias * (1.0 - p_ahead))
+                c_ahead = _sample_binomial(cancel_qty, p_ahead, rng)
+                min_ahead = max(0, cancel_qty - maker.q_behind)
+                max_ahead = min(cancel_qty, maker.q_ahead)
+                if c_ahead < min_ahead:
+                    c_ahead = min_ahead
+                elif c_ahead > max_ahead:
+                    c_ahead = max_ahead
+            c_behind = cancel_qty - c_ahead
+            maker.q_ahead -= c_ahead
+            maker.q_behind -= c_behind
+
+        new_bg = bg - cancel_qty
+        if new_bg == 0:
+            del bg_book[price]
+        else:
+            bg_book[price] = new_bg
+        return cancel_qty
+
+    def execute_market_order(
+        self,
+        aggressor_side: int,
+        qty: int,
+        time: float,
+        *,
+        is_toxic_sweep: bool = False,
+    ) -> list[FillEvent]:
+        """Execute an aggressive market order strictly in FIFO price-time priority.
+
+        ``aggressor_side == BID (+1)`` is an aggressive BUY lifting the ASK book
+        (resulting in SELL ``-1`` fills for a resting maker ask).
+        ``aggressor_side == ASK (-1)`` is an aggressive SELL hitting the BID book
+        (resulting in BUY ``+1`` fills for a resting maker bid).
+        """
+        if qty <= 0:
+            return []
+
+        mid_before_ticks = self.mid_ticks
+        mid_before = mid_before_ticks * self.tick_size
+        fills: list[FillEvent] = []
+        qty_rem = int(qty)
+
+        if aggressor_side == BID:
+            # Aggressive buy lifts asks in ascending price order
+            while qty_rem > 0:
+                has_bg = bool(self.bg_asks)
+                has_m = self.maker_ask is not None
+                if not has_bg and not has_m:
+                    break
+                if has_bg and has_m:
+                    bg_best = min(self.bg_asks)
+                    p = bg_best if bg_best < self.maker_ask.price else self.maker_ask.price
+                elif has_bg:
+                    p = min(self.bg_asks)
+                else:
+                    p = self.maker_ask.price  # type: ignore[union-attr]
+
+                if self.maker_ask is not None and self.maker_ask.price == p:
+                    m = self.maker_ask
+                    if m.q_ahead > 0:
+                        hit_a = min(qty_rem, m.q_ahead)
+                        m.q_ahead -= hit_a
+                        self._dec_bg(self.bg_asks, p, hit_a)
+                        qty_rem -= hit_a
+                    if qty_rem > 0 and m.q_ahead == 0:
+                        hit_m = min(qty_rem, m.qty)
+                        m.qty -= hit_m
+                        qty_rem -= hit_m
+                        fills.append(
+                            FillEvent(
+                                time=time,
+                                side=ASK,  # maker sold
+                                price_tick=p,
+                                price=p * self.tick_size,
+                                qty=hit_m,
+                                mid_before_ticks=mid_before_ticks,
+                                mid_before=mid_before,
+                                is_maker=True,
+                                fee=hit_m * self.maker_fee,
+                                is_toxic_sweep=is_toxic_sweep,
+                                q_ahead_at_place=m.initial_q_ahead,
+                            )
+                        )
+                        if m.qty == 0:
+                            self.maker_ask = None
+                    if qty_rem > 0 and p in self.bg_asks:
+                        hit_b = min(qty_rem, self.bg_asks[p])
+                        self._dec_bg(self.bg_asks, p, hit_b)
+                        qty_rem -= hit_b
+                else:
+                    hit_bg = min(qty_rem, self.bg_asks[p])
+                    self._dec_bg(self.bg_asks, p, hit_bg)
+                    qty_rem -= hit_bg
+
+            self._ensure_side_liquidity(ASK, int(math.floor(mid_before_ticks)) + 2)
+        else:
+            # Aggressive sell hits bids in descending price order
+            while qty_rem > 0:
+                has_bg = bool(self.bg_bids)
+                has_m = self.maker_bid is not None
+                if not has_bg and not has_m:
+                    break
+                if has_bg and has_m:
+                    bg_best = max(self.bg_bids)
+                    p = bg_best if bg_best > self.maker_bid.price else self.maker_bid.price
+                elif has_bg:
+                    p = max(self.bg_bids)
+                else:
+                    p = self.maker_bid.price  # type: ignore[union-attr]
+
+                if self.maker_bid is not None and self.maker_bid.price == p:
+                    m = self.maker_bid
+                    if m.q_ahead > 0:
+                        hit_a = min(qty_rem, m.q_ahead)
+                        m.q_ahead -= hit_a
+                        self._dec_bg(self.bg_bids, p, hit_a)
+                        qty_rem -= hit_a
+                    if qty_rem > 0 and m.q_ahead == 0:
+                        hit_m = min(qty_rem, m.qty)
+                        m.qty -= hit_m
+                        qty_rem -= hit_m
+                        fills.append(
+                            FillEvent(
+                                time=time,
+                                side=BID,  # maker bought
+                                price_tick=p,
+                                price=p * self.tick_size,
+                                qty=hit_m,
+                                mid_before_ticks=mid_before_ticks,
+                                mid_before=mid_before,
+                                is_maker=True,
+                                fee=hit_m * self.maker_fee,
+                                is_toxic_sweep=is_toxic_sweep,
+                                q_ahead_at_place=m.initial_q_ahead,
+                            )
+                        )
+                        if m.qty == 0:
+                            self.maker_bid = None
+                    if qty_rem > 0 and p in self.bg_bids:
+                        hit_b = min(qty_rem, self.bg_bids[p])
+                        self._dec_bg(self.bg_bids, p, hit_b)
+                        qty_rem -= hit_b
+                else:
+                    hit_bg = min(qty_rem, self.bg_bids[p])
+                    self._dec_bg(self.bg_bids, p, hit_bg)
+                    qty_rem -= hit_bg
+
+            self._ensure_side_liquidity(BID, int(math.ceil(mid_before_ticks)) - 2)
+
+        return fills
+
+    def replenish_around_fair(
+        self,
+        fair_ticks: float,
+        rng: random.Random,
+        *,
+        stale_pull_frac: float = 0.0,
+        front_bias: float = 0.0,
+    ) -> None:
+        """Background LP book maintenance around latent fair value ``fair_ticks``.
+
+        - Cancels a fraction of stale background quotes (bids > fair - 0.5, asks < fair + 0.5).
+        - Replenishes depth across ``num_levels`` ticks on each side so the book tracks fair value.
+        - Prunes far-away background levels to keep the book compact and fast.
+        """
+        target_bid = int(math.floor(fair_ticks - 0.5))
+        target_ask = target_bid + 1
+        if target_ask < int(math.ceil(fair_ticks + 0.5)):
+            # Allow 2-tick spread transiently when fair is right on a tick
+            target_ask = int(math.ceil(fair_ticks + 0.5))
+
+        # 1. Pull stale background quotes
+        if stale_pull_frac > 0.0:
+            stale_bids = [p for p in self.bg_bids if p > target_bid]
+            for p in stale_bids:
+                q_cancel = max(1, int(round(self.bg_bids[p] * stale_pull_frac)))
+                self.cancel_background_limit(BID, p, q_cancel, rng, front_bias=front_bias)
+            stale_asks = [p for p in self.bg_asks if p < target_ask]
+            for p in stale_asks:
+                q_cancel = max(1, int(round(self.bg_asks[p] * stale_pull_frac)))
+                self.cancel_background_limit(ASK, p, q_cancel, rng, front_bias=front_bias)
+
+        # 2. Keep multi-level background depth populated around [target_bid, target_ask]
+        ba = self.best_ask
+        for lvl in range(self.num_levels):
+            p = target_bid - lvl
+            if p >= ba:
+                continue
+            desired = self.base_depth + 2 * lvl
+            cur = self.bg_bids.get(p, 0)
+            if cur < desired - 2:
+                add_q = rng.randint(2, max(2, desired - cur))
+                self.add_background_limit(BID, p, add_q)
+
+        bb = self.best_bid
+        for lvl in range(self.num_levels):
+            p = target_ask + lvl
+            if p <= bb:
+                continue
+            desired = self.base_depth + 2 * lvl
+            cur = self.bg_asks.get(p, 0)
+            if cur < desired - 2:
+                add_q = rng.randint(2, max(2, desired - cur))
+                self.add_background_limit(ASK, p, add_q)
+
+        # 3. Prune deep background levels beyond num_levels + 4 ticks (never deleting maker level)
+        min_keep_bid = target_bid - self.num_levels - 4
+        for p in list(self.bg_bids):
+            if p < min_keep_bid and (self.maker_bid is None or self.maker_bid.price != p):
+                del self.bg_bids[p]
+        max_keep_ask = target_ask + self.num_levels + 4
+        for p in list(self.bg_asks):
+            if p > max_keep_ask and (self.maker_ask is None or self.maker_ask.price != p):
+                del self.bg_asks[p]
+
+        self._ensure_side_liquidity(BID, target_bid)
+        self._ensure_side_liquidity(ASK, target_ask)
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _dec_bg(book: dict[int, int], price: int, amount: int) -> None:
+        rem = book[price] - amount
+        if rem <= 0:
+            del book[price]
+        else:
+            book[price] = rem
+
+    def _ensure_side_liquidity(self, side: int, anchor_tick: int) -> None:
+        if side == BID and not self.bg_bids and self.maker_bid is None:
+            safe_p = min(anchor_tick, self.best_ask - 1) if (self.bg_asks or self.maker_ask) else anchor_tick
+            self.bg_bids[safe_p] = self.base_depth
+        elif side == ASK and not self.bg_asks and self.maker_ask is None:
+            safe_p = max(anchor_tick, self.best_bid + 1) if (self.bg_bids or self.maker_bid) else anchor_tick
+            self.bg_asks[safe_p] = self.base_depth

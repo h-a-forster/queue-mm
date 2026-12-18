@@ -1,0 +1,250 @@
+"""Bivariate Hawkes process via exact Ogata thinning plus O(1) online intensity tracker.
+
+Intensity dynamics for aggressive buy (+1) and aggressive sell (-1) market orders:
+    lambda_b(t) = mu_b + alpha_self * R_b(t) + alpha_cross * R_s(t)
+    lambda_s(t) = mu_s + alpha_cross * R_b(t) + alpha_self * R_s(t)
+where R_j(t) = sum_{t_k^j < t} exp(-beta * (t - t_k^j)).
+
+For symmetric parameters (mu_b = mu_s = mu), the branching ratio is
+    rho = (alpha_self + alpha_cross) / beta < 1
+and the exact stationary mean intensity per side is
+    E[lambda_i] = mu / (1 - rho).
+"""
+
+from __future__ import annotations
+
+import math
+import random
+from dataclasses import dataclass
+
+import numpy as np
+
+BUY: int = 1
+SELL: int = -1
+
+
+@dataclass(frozen=True, slots=True)
+class HawkesParams:
+    """Parameters of a symmetric/asymmetric exponential bivariate Hawkes process."""
+
+    mu_buy: float
+    mu_sell: float
+    alpha_self: float
+    alpha_cross: float
+    beta: float
+
+    def __post_init__(self) -> None:
+        if self.mu_buy <= 0.0 or self.mu_sell <= 0.0:
+            raise ValueError("Baseline intensities mu_buy and mu_sell must be positive.")
+        if self.alpha_self < 0.0 or self.alpha_cross < 0.0:
+            raise ValueError("Excitation parameters alpha_self and alpha_cross must be >= 0.")
+        if self.beta <= 0.0:
+            raise ValueError("Decay rate beta must be positive.")
+        if self.branching_ratio >= 1.0:
+            raise ValueError(
+                f"Process is non-stationary: branching ratio rho={self.branching_ratio:.4f} >= 1."
+            )
+
+    @classmethod
+    def from_target_rate(
+        cls,
+        target_rate_per_side: float,
+        rho: float,
+        beta: float = 2.0,
+        self_share: float = 0.85,
+    ) -> HawkesParams:
+        """Construct symmetric Hawkes parameters with fixed stationary mean rate per side.
+
+        Holding ``target_rate_per_side`` constant while sweeping ``rho`` isolates order-flow
+        clustering from average trading volume: ``mu = target_rate_per_side * (1 - rho)``.
+        """
+        if not (0.0 <= rho < 1.0):
+            raise ValueError(f"rho must lie in [0, 1), got {rho}")
+        if not (0.0 <= self_share <= 1.0):
+            raise ValueError(f"self_share must lie in [0, 1], got {self_share}")
+        mu = target_rate_per_side * (1.0 - rho)
+        alpha_self = self_share * rho * beta
+        alpha_cross = (1.0 - self_share) * rho * beta
+        return cls(
+            mu_buy=mu,
+            mu_sell=mu,
+            alpha_self=alpha_self,
+            alpha_cross=alpha_cross,
+            beta=beta,
+        )
+
+    @property
+    def branching_ratio(self) -> float:
+        """Spectral radius rho = (alpha_self + alpha_cross) / beta of the branching matrix."""
+        return (self.alpha_self + self.alpha_cross) / self.beta
+
+    @property
+    def stationary_intensity_buy(self) -> float:
+        """Exact stationary mean intensity E[lambda_buy] under the 2x2 matrix (I - G)^{-1} mu."""
+        g_s = self.alpha_self / self.beta
+        g_c = self.alpha_cross / self.beta
+        det = (1.0 - g_s) ** 2 - g_c**2
+        return ((1.0 - g_s) * self.mu_buy + g_c * self.mu_sell) / det
+
+    @property
+    def stationary_intensity_sell(self) -> float:
+        """Exact stationary mean intensity E[lambda_sell] under the 2x2 matrix (I - G)^{-1} mu."""
+        g_s = self.alpha_self / self.beta
+        g_c = self.alpha_cross / self.beta
+        det = (1.0 - g_s) ** 2 - g_c**2
+        return (g_c * self.mu_buy + (1.0 - g_s) * self.mu_sell) / det
+
+    @property
+    def stationary_total_intensity(self) -> float:
+        return self.stationary_intensity_buy + self.stationary_intensity_sell
+
+
+class BivariateHawkesProcess:
+    """Exact Ogata thinning simulator for an exponential bivariate Hawkes process."""
+
+    def __init__(self, params: HawkesParams) -> None:
+        self.params = params
+
+    def simulate(
+        self,
+        horizon: float,
+        rng: random.Random,
+        *,
+        burn_in: float = 0.0,
+    ) -> list[tuple[float, int]]:
+        """Simulate ``(time, side)`` events over ``[0, horizon]`` via Ogata thinning.
+
+        If ``burn_in > 0``, simulates over ``[-burn_in, horizon]`` and returns only events
+        with ``t >= 0`` so the process starts in its stationary regime.
+        """
+        p = self.params
+        mu_b = p.mu_buy
+        mu_s = p.mu_sell
+        a_s = p.alpha_self
+        a_c = p.alpha_cross
+        beta = p.beta
+
+        t = -float(burn_in)
+        r_b = 0.0
+        r_s = 0.0
+        events: list[tuple[float, int]] = []
+
+        # Because alpha_s, alpha_c >= 0 and beta > 0, total intensity is non-increasing
+        # between events, so the exact Ogata upper bound is lambda_b(t+) + lambda_s(t+).
+        lam_b = mu_b
+        lam_s = mu_s
+        m_bound = lam_b + lam_s
+
+        while True:
+            u_dt = rng.random()
+            if u_dt <= 1e-15:
+                u_dt = 1e-15
+            dt = -math.log(u_dt) / m_bound
+            t += dt
+            if t >= horizon:
+                break
+
+            decay = math.exp(-beta * dt)
+            r_b *= decay
+            r_s *= decay
+
+            lam_b = mu_b + a_s * r_b + a_c * r_s
+            lam_s = mu_s + a_c * r_b + a_s * r_s
+            lam_tot = lam_b + lam_s
+
+            u_acc = rng.random() * m_bound
+            if u_acc < lam_b:
+                r_b += 1.0
+                if t >= 0.0:
+                    events.append((t, BUY))
+                m_bound = lam_tot + a_s + a_c
+            elif u_acc < lam_tot:
+                r_s += 1.0
+                if t >= 0.0:
+                    events.append((t, SELL))
+                m_bound = lam_tot + a_s + a_c
+            else:
+                # Thinned candidate; tighten upper bound to current exact total intensity
+                m_bound = lam_tot
+
+        return events
+
+
+def compensator_increments(
+    events: list[tuple[float, int]],
+    params: HawkesParams,
+) -> np.ndarray:
+    """Exact time-rescaled compensator increments Delta Lambda_k = int_{t_{k-1}}^{t_k} lambda_tot(u) du.
+
+    By the time-rescaling theorem, for an exact realization starting from R_b(0)=R_s(0)=0
+    (i.e. ``burn_in=0``), these increments are exact i.i.d. Exp(1).
+    """
+    if not events:
+        return np.empty(0, dtype=np.float64)
+
+    mu_tot = params.mu_buy + params.mu_sell
+    alpha_sum = params.alpha_self + params.alpha_cross
+    beta = params.beta
+
+    increments = np.empty(len(events), dtype=np.float64)
+    t_prev = 0.0
+    r_tot = 0.0  # r_b + r_s
+
+    for idx, (t_k, _side) in enumerate(events):
+        dt = t_k - t_prev
+        decay = math.exp(-beta * dt)
+        increments[idx] = mu_tot * dt + (alpha_sum / beta) * r_tot * (1.0 - decay)
+        r_tot = r_tot * decay + 1.0
+        t_prev = t_k
+
+    return increments
+
+
+def empirical_sign_autocorrelation(events: list[tuple[float, int]], lag: int = 1) -> float:
+    """Empirical lag-``k`` autocorrelation of aggressive trade signs ``epsilon_n in {-1, +1}``."""
+    if len(events) <= lag + 2:
+        return 0.0
+    signs = np.fromiter((s for _, s in events), dtype=np.float64, count=len(events))
+    x = signs[:-lag]
+    y = signs[lag:]
+    xm = x - x.mean()
+    ym = y - y.mean()
+    denom = float(np.sqrt(np.dot(xm, xm) * np.dot(ym, ym)))
+    if denom <= 0.0:
+        return 0.0
+    return float(np.dot(xm, ym) / denom)
+
+
+class OnlineHawkesTracker:
+    """O(1) online Hawkes intensity estimator updated strictly from public trade prints."""
+
+    def __init__(self, params: HawkesParams) -> None:
+        self.params = params
+        self.last_time = 0.0
+        self.r_buy = 0.0
+        self.r_sell = 0.0
+
+    def decay_to(self, time: float) -> tuple[float, float]:
+        """Decay kernel states to ``time`` without adding an event and return ``(lam_b, lam_s)``."""
+        dt = time - self.last_time
+        if dt > 0.0:
+            decay = math.exp(-self.params.beta * dt)
+            self.r_buy *= decay
+            self.r_sell *= decay
+            self.last_time = time
+        p = self.params
+        lam_b = p.mu_buy + p.alpha_self * self.r_buy + p.alpha_cross * self.r_sell
+        lam_s = p.mu_sell + p.alpha_cross * self.r_buy + p.alpha_self * self.r_sell
+        return lam_b, lam_s
+
+    def observe_trade(self, time: float, aggressor_side: int, weight: float = 1.0) -> tuple[float, float]:
+        """Incorporate a public aggressive trade at ``time`` and return updated ``(lam_b, lam_s)``."""
+        self.decay_to(time)
+        if aggressor_side == BUY:
+            self.r_buy += weight
+        else:
+            self.r_sell += weight
+        p = self.params
+        lam_b = p.mu_buy + p.alpha_self * self.r_buy + p.alpha_cross * self.r_sell
+        lam_s = p.mu_sell + p.alpha_cross * self.r_buy + p.alpha_self * self.r_sell
+        return lam_b, lam_s
