@@ -95,3 +95,68 @@ def test_deterministic_reproducibility_same_seed() -> None:
     assert a1.total_fills == a2.total_fills
     assert a1.gross_spread == a2.gross_spread
     assert a1.adverse_selection_5s == a2.adverse_selection_5s
+
+
+def test_conservation_adversarial_edge_cases() -> None:
+    """Zero fills, late fills past T-30s, mixed maker/taker fees, and mid history extending past T."""
+    # 1. Zero fills
+    attr_zero = compute_path_attribution(
+        fills=[],
+        mid_times=[0.0, 50.0, 100.0],
+        mid_prices=[100.005, 100.255, 99.805],
+        horizon_T=100.0,
+        tick_size=0.01,
+        inventory_std=0.0,
+        max_abs_inventory=0,
+        cancel_replace_count=0,
+        queue_resets_same_price=0,
+    )
+    assert attr_zero.exact_total_pnl == 0.0
+    assert attr_zero.max_conservation_error == 0.0
+    assert attr_zero.final_inventory == 0
+    assert attr_zero.total_volume == 0
+
+    # 2. Fills right before session end (t + 30s > horizon_T), non-zero terminal inventory,
+    #    both maker rebate & taker fee, AND mid_times extending past horizon_T.
+    late_fills = [
+        FillEvent(
+            time=95.0,
+            side=BID,
+            price_tick=10_000,
+            price=100.00,
+            qty=3,
+            mid_before_ticks=10_000.5,
+            mid_before=100.005,
+            is_maker=True,
+            fee=-0.0015,
+        ),
+        FillEvent(
+            time=99.5,
+            side=ASK,
+            price_tick=10_003,
+            price=100.03,
+            qty=1,
+            mid_before_ticks=10_002.5,
+            mid_before=100.025,
+            is_maker=False,
+            fee=0.0030,
+        ),
+    ]
+    # Note: t=120.0 entry is BEYOND horizon_T=100.0; terminal_mid MUST be mid(100.0)=100.055, not 105.005!
+    attr_late = compute_path_attribution(
+        fills=late_fills,
+        mid_times=[0.0, 95.0, 96.0, 99.5, 100.0, 120.0],
+        mid_prices=[100.005, 100.005, 100.015, 100.025, 100.055, 105.005],
+        horizon_T=100.0,
+        tick_size=0.01,
+        inventory_std=1.2,
+        max_abs_inventory=3,
+        cancel_replace_count=4,
+        queue_resets_same_price=0,
+    )
+    assert attr_late.terminal_mid == pytest.approx(100.055)
+    assert attr_late.final_inventory == 2
+    assert attr_late.max_conservation_error < 1e-12
+    # For the t=99.5 fill with tau=5s and tau=30s clamped to T=100.0, inventory_drift_mtm(30s) must be 0
+    assert abs(attr_late.decompositions[30.0].inventory_drift_mtm) < 1e-12
+

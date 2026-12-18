@@ -34,7 +34,7 @@ POLICY_ORDER: tuple[str, ...] = (
     "hawkes-toxic",
     "queue-aware-full",
 )
-HYSTERESIS_GRID: tuple[float, ...] = (0.0, 0.25, 0.5, 1.0, 2.0)
+HYSTERESIS_GRID: tuple[float, ...] = (0.0, 0.15, 0.25, 0.5, 1.0, 2.0)
 LATENCY_GRID_MS: tuple[int, ...] = (0, 5, 20, 50, 100, 250)
 HAWKES_RHO_GRID: tuple[float, ...] = (0.0, 0.3, 0.6, 0.8)
 
@@ -109,13 +109,17 @@ def summarize_paths(attrs: list[PathAttribution]) -> dict[str, Any]:
         dtype=np.float64,
     )
     cr = np.array([a.cancel_replace_count for a in attrs], dtype=np.float64)
-    spr_per_lot = np.array([a.gross_spread_per_lot_ticks for a in attrs], dtype=np.float64)
+    pure_cancels = np.array([a.cancel_count for a in attrs], dtype=np.float64)
+    total_cancels = np.array([a.total_cancel_count for a in attrs], dtype=np.float64)
+    active_attrs = [a for a in attrs if a.total_volume > 0]
+    spr_per_lot = np.array([a.gross_spread_per_lot_ticks for a in active_attrs], dtype=np.float64)
     max_cons_err = float(max(a.max_conservation_error for a in attrs))
     assert max_cons_err < 1e-12, f"Conservation error exceeded 1e-12: {max_cons_err:.3e}"
 
     pnl_mean, pnl_ci95 = _mean_ci95(pnls)
     pnl_std = float(np.std(pnls, ddof=1)) if n > 1 else 0.0
     session_sharpe = pnl_mean / pnl_std if pnl_std > 1e-15 else 0.0
+    # 252-session annualized scaling (treating each simulated session as one trading period)
     ann_sharpe = session_sharpe * math.sqrt(252.0)
 
     # 5% CVaR (mean of worst 5% sessions) and 5% VaR
@@ -134,14 +138,21 @@ def summarize_paths(attrs: list[PathAttribution]) -> dict[str, Any]:
     tox_mean, tox_ci95 = _mean_ci95(toxic)
     tox_pct_mean, tox_pct_ci95 = _mean_ci95(tox_share * 100.0)
     cr_mean, _ = _mean_ci95(cr)
-    spr_lot_mean, _ = _mean_ci95(spr_per_lot)
+    cancel_mean, _ = _mean_ci95(pure_cancels)
+    total_cancel_mean, _ = _mean_ci95(total_cancels)
+    spr_lot_mean = float(np.mean(spr_per_lot)) if active_attrs else 0.0
 
-    # Markout curve (mean & 95% CI in ticks at each horizon)
+    # Markout curve (mean & 95% CI in ticks at each horizon over active-fill paths)
     markout_curve: dict[str, dict[str, float]] = {}
+    n_act = len(active_attrs)
     for tau in DEFAULT_MARKOUT_HORIZONS:
-        arr = np.array([a.markout_curve_ticks[tau] for a in attrs], dtype=np.float64)
-        m, ci = _mean_ci95(arr)
-        markout_curve[str(tau)] = {"mean": m, "ci95": ci}
+        if n_act == 0:
+            markout_curve[str(tau)] = {"mean": 0.0, "ci95": 0.0}
+        else:
+            arr = np.array([a.markout_curve_ticks[tau] for a in active_attrs], dtype=np.float64)
+            m = float(np.mean(arr))
+            ci = 1.96 * float(np.std(arr, ddof=1) / math.sqrt(n_act)) if n_act > 1 else 0.0
+            markout_curve[str(tau)] = {"mean": m, "ci95": ci}
 
     net_edge_5s_ticks = spr_lot_mean + markout_curve["5.0"]["mean"]
 
@@ -178,6 +189,8 @@ def summarize_paths(attrs: list[PathAttribution]) -> dict[str, Any]:
         "toxic_fill_pct_mean": tox_pct_mean,
         "toxic_fill_pct_ci95": tox_pct_ci95,
         "cancel_replace_mean": cr_mean,
+        "cancel_count_mean": cancel_mean,
+        "total_cancel_mean": total_cancel_mean,
         "gross_spread_per_lot_ticks": spr_lot_mean,
         "net_edge_5s_ticks": net_edge_5s_ticks,
         "markout_curve_ticks": markout_curve,

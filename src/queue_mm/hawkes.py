@@ -227,6 +227,11 @@ class OnlineHawkesTracker:
     def decay_to(self, time: float) -> tuple[float, float]:
         """Decay kernel states to ``time`` without adding an event and return ``(lam_b, lam_s)``."""
         dt = time - self.last_time
+        if dt < -1e-12:
+            raise ValueError(
+                f"OnlineHawkesTracker timestamps must be non-decreasing: "
+                f"got time={time} < last_time={self.last_time}"
+            )
         if dt > 0.0:
             decay = math.exp(-self.params.beta * dt)
             self.r_buy *= decay

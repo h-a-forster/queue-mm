@@ -72,6 +72,8 @@ class PathAttribution:
     max_abs_inventory: int
     cancel_replace_count: int
     queue_resets_same_price: int
+    cancel_count: int = 0
+    total_cancel_count: int = 0
 
 
 def mid_price_at(mid_times: list[float], mid_prices: list[float], query_time: float) -> float:
@@ -93,6 +95,7 @@ def compute_path_attribution(
     max_abs_inventory: int,
     cancel_replace_count: int,
     queue_resets_same_price: int,
+    cancel_count: int = 0,
     markout_horizons: tuple[float, ...] = DEFAULT_MARKOUT_HORIZONS,
     conservation_tol: float = 1e-12,
 ) -> PathAttribution:
@@ -100,7 +103,7 @@ def compute_path_attribution(
     if not mid_times or len(mid_times) != len(mid_prices):
         raise ValueError("mid_times and mid_prices must be non-empty and of equal length.")
 
-    terminal_mid = mid_prices[-1]
+    terminal_mid = mid_price_at(mid_times, mid_prices, horizon_T)
 
     # Exact ledger accounting using Shewchuk full-precision summation (math.fsum)
     # to eliminate floating-point cancellation when cash sums large ~$100 notional fills.
@@ -172,14 +175,14 @@ def compute_path_attribution(
     if total_volume > 0:
         inv_vol_tick = 1.0 / (total_volume * tick_size)
         for tau in markout_horizons:
-            total_mo = 0.0
+            mo_terms: list[float] = []
             for f in fills:
                 t_mark = f.time + tau
                 if t_mark > horizon_T:
                     t_mark = horizon_T
                 m_tau = mid_price_at(mid_times, mid_prices, t_mark)
-                total_mo += f.side * f.qty * (m_tau - f.mid_before)
-            markout_curve_ticks[tau] = total_mo * inv_vol_tick
+                mo_terms.append(f.side * f.qty * (m_tau - f.mid_before))
+            markout_curve_ticks[tau] = math.fsum(mo_terms) * inv_vol_tick
         gross_spread_per_lot_ticks = gross_spread * inv_vol_tick
     else:
         for tau in markout_horizons:
@@ -209,4 +212,6 @@ def compute_path_attribution(
         max_abs_inventory=max_abs_inventory,
         cancel_replace_count=cancel_replace_count,
         queue_resets_same_price=queue_resets_same_price,
+        cancel_count=cancel_count,
+        total_cancel_count=cancel_replace_count + cancel_count,
     )

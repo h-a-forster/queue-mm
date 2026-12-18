@@ -214,8 +214,9 @@ def plot_exp2(exp2: dict[str, Any], out_path: Path) -> None:
             color="#1b4f72",
         )
 
+    last_x = len(hs) - 1
     ax1.axvspan(-0.35, 0.35, color="#e74c3c", alpha=0.07, zorder=1)
-    ax1.axvspan(3.65, 4.35, color="#8e44ad", alpha=0.07, zorder=1)
+    ax1.axvspan(last_x - 0.35, last_x + 0.35, color="#8e44ad", alpha=0.07, zorder=1)
     ax1.text(
         -0.28,
         y_max + 0.37 * y_span,
@@ -227,7 +228,7 @@ def plot_exp2(exp2: dict[str, Any], out_path: Path) -> None:
         va="top",
     )
     ax1.text(
-        4.28,
+        last_x + 0.28,
         y_max + 0.37 * y_span,
         "Stale-Quote Pick-Off\n(slow to retreat)",
         fontsize=8.3,
@@ -336,10 +337,12 @@ def plot_exp3(exp3: dict[str, Any], out_path: Path) -> None:
 
     # Panel A: Post-fill markout curves t = 0..30s
     mean_gross_half = float(np.mean([r["gross_spread_per_lot_ticks"] for r in rows]))
+    min_mo = 0.0
     for row, col in zip(rows, palette, strict=True):
         lat = row["latency_ms"]
         mo = np.array([row["markout_curve_ticks"][str(h)]["mean"] for h in horizons])
         ci = np.array([row["markout_curve_ticks"][str(h)]["ci95"] for h in horizons])
+        min_mo = min(min_mo, float(np.min(mo - ci)))
         ax1.plot(x_h, mo, marker="o", markersize=4.5, linewidth=2.0, color=col, label=f"{lat} ms")
         ax1.fill_between(x_h, mo - ci, mo + ci, color=col, alpha=0.10)
 
@@ -351,7 +354,7 @@ def plot_exp3(exp3: dict[str, Any], out_path: Path) -> None:
         linestyle="--",
         label=f"Break-even (−Gross Spread = −{mean_gross_half:.2f}t)",
     )
-    ax1.set_ylim(-1.08, 0.06)
+    ax1.set_ylim(min(min_mo, -mean_gross_half) - 0.12, 0.08)
     ax1.set_xticks(_xform(np.array(x_ticks_h)))
     ax1.set_xticklabels([f"{h:g}s" for h in x_ticks_h])
     ax1.set_xlabel("Post-Fill Markout Horizon τ (seconds, log-spaced)")
@@ -444,9 +447,11 @@ def plot_exp4(exp4: dict[str, Any], out_path: Path) -> None:
         "obi-skew": "OBI Skew",
         "queue-aware-full": "Queue-Aware",
     }
+    max_p99 = 0.0
     for pname in policies:
         p99 = np.array([r["policies"][pname]["max_abs_inv_p99"] for r in regimes])
         inv_sd = np.array([r["policies"][pname]["inventory_std_mean"] for r in regimes])
+        max_p99 = max(max_p99, float(np.max(p99)))
         col = POLICY_COLORS[pname]
         ax1.plot(
             x,
@@ -469,7 +474,7 @@ def plot_exp4(exp4: dict[str, Any], out_path: Path) -> None:
             label=f"{short[pname]} (Inv SD)",
         )
 
-    ax1.set_ylim(0.5, 16.0)
+    ax1.set_ylim(0.0, max(10.0, max_p99 * 1.42))
     ax1.set_xticks(x)
     ax1.set_xticklabels(x_labels)
     ax1.set_xlabel("Hawkes Branching Ratio ρ (fixed stationary rate λ̄ = 1.6/s/side)")

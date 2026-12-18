@@ -16,24 +16,43 @@ BID: int = 1
 ASK: int = -1
 
 
-def _sample_binomial(n: int, p: float, rng: random.Random) -> int:
-    """Fast exact scalar Binomial(n, p) sampler using stdlib RNG."""
-    if n <= 0 or p <= 0.0:
+def _sample_cancel_ahead(
+    q_ahead: int,
+    q_behind: int,
+    cancel_qty: int,
+    rng: random.Random,
+    *,
+    front_bias: float = 0.0,
+) -> int:
+    """Exact without-replacement sampler for background cancellations ahead of the maker.
+
+    When ``front_bias == 0.0``, this is exact ``Hypergeometric(q_ahead + q_behind, q_ahead, cancel_qty)``
+    with zero clamping bias. When ``front_bias > 0.0``, each cancelled unit drawn without
+    replacement tilts its selection probability toward ``q_ahead`` while strictly respecting
+    remaining counts ``(rem_ahead, rem_behind)``.
+    """
+    if cancel_qty <= 0 or q_ahead <= 0:
         return 0
-    if p >= 1.0:
-        return n
-    if n <= 32:
-        # Direct Bernoulli trials are fastest for typical LOB cancellation sizes.
-        count = 0
-        for _ in range(n):
-            if rng.random() < p:
-                count += 1
-        return count
-    # Normal approximation fallback for very large cancellations, clamped to [0, n].
-    mean = n * p
-    std = math.sqrt(n * p * (1.0 - p))
-    val = int(round(rng.gauss(mean, std)))
-    return max(0, min(n, val))
+    if q_behind <= 0:
+        return min(cancel_qty, q_ahead)
+    rem_ahead = q_ahead
+    rem_behind = q_behind
+    c_ahead = 0
+    for _ in range(cancel_qty):
+        if rem_ahead == 0:
+            break
+        if rem_behind == 0:
+            c_ahead += cancel_qty - (q_ahead - rem_ahead) - (q_behind - rem_behind)
+            break
+        p_ahead = rem_ahead / (rem_ahead + rem_behind)
+        if front_bias > 0.0:
+            p_ahead = min(1.0, p_ahead + front_bias * (1.0 - p_ahead))
+        if rng.random() < p_ahead:
+            c_ahead += 1
+            rem_ahead -= 1
+        else:
+            rem_behind -= 1
+    return c_ahead
 
 
 @dataclass(slots=True)
@@ -424,21 +443,13 @@ class IntegerTickLOB:
 
         maker = self.maker_bid if side == BID else self.maker_ask
         if maker is not None and maker.price == price:
-            if maker.q_ahead == 0:
-                c_ahead = 0
-            elif maker.q_behind == 0:
-                c_ahead = cancel_qty
-            else:
-                p_ahead = maker.q_ahead / bg
-                if front_bias > 0.0:
-                    p_ahead = min(1.0, p_ahead + front_bias * (1.0 - p_ahead))
-                c_ahead = _sample_binomial(cancel_qty, p_ahead, rng)
-                min_ahead = max(0, cancel_qty - maker.q_behind)
-                max_ahead = min(cancel_qty, maker.q_ahead)
-                if c_ahead < min_ahead:
-                    c_ahead = min_ahead
-                elif c_ahead > max_ahead:
-                    c_ahead = max_ahead
+            c_ahead = _sample_cancel_ahead(
+                maker.q_ahead,
+                maker.q_behind,
+                cancel_qty,
+                rng,
+                front_bias=front_bias,
+            )
             c_behind = cancel_qty - c_ahead
             maker.q_ahead -= c_ahead
             maker.q_behind -= c_behind
@@ -475,6 +486,7 @@ class IntegerTickLOB:
 
         if aggressor_side == BID:
             # Aggressive buy lifts asks in ascending price order
+            last_swept_p = int(math.floor(mid_before_ticks)) + 1
             while qty_rem > 0:
                 has_bg = bool(self.bg_asks)
                 has_m = self.maker_ask is not None
@@ -487,6 +499,7 @@ class IntegerTickLOB:
                     p = min(self.bg_asks)
                 else:
                     p = self.maker_ask.price  # type: ignore[union-attr]
+                last_swept_p = p
 
                 if self.maker_ask is not None and self.maker_ask.price == p:
                     m = self.maker_ask
@@ -525,9 +538,10 @@ class IntegerTickLOB:
                     self._dec_bg(self.bg_asks, p, hit_bg)
                     qty_rem -= hit_bg
 
-            self._ensure_side_liquidity(ASK, int(math.floor(mid_before_ticks)) + 2)
+            self._ensure_side_liquidity(ASK, last_swept_p + 1)
         else:
             # Aggressive sell hits bids in descending price order
+            last_swept_p = int(math.ceil(mid_before_ticks)) - 1
             while qty_rem > 0:
                 has_bg = bool(self.bg_bids)
                 has_m = self.maker_bid is not None
@@ -540,6 +554,7 @@ class IntegerTickLOB:
                     p = max(self.bg_bids)
                 else:
                     p = self.maker_bid.price  # type: ignore[union-attr]
+                last_swept_p = p
 
                 if self.maker_bid is not None and self.maker_bid.price == p:
                     m = self.maker_bid
@@ -578,7 +593,7 @@ class IntegerTickLOB:
                     self._dec_bg(self.bg_bids, p, hit_bg)
                     qty_rem -= hit_bg
 
-            self._ensure_side_liquidity(BID, int(math.ceil(mid_before_ticks)) - 2)
+            self._ensure_side_liquidity(BID, last_swept_p - 1)
 
         return fills
 
@@ -596,11 +611,15 @@ class IntegerTickLOB:
         - Replenishes depth across ``num_levels`` ticks on each side so the book tracks fair value.
         - Prunes far-away background levels to keep the book compact and fast.
         """
-        target_bid = int(math.floor(fair_ticks - 0.5))
-        target_ask = target_bid + 1
-        if target_ask < int(math.ceil(fair_ticks + 0.5)):
-            # Allow 2-tick spread transiently when fair is right on a tick
-            target_ask = int(math.ceil(fair_ticks + 0.5))
+        nearest_tick = int(round(fair_ticks))
+        if abs(fair_ticks - nearest_tick) < 0.10:
+            # Allow transient 2-tick spread when fair sits right on an integer tick
+            target_bid = nearest_tick - 1
+            target_ask = nearest_tick + 1
+        else:
+            # Default 1-tick spread bracketing latent fair value
+            target_bid = int(math.floor(fair_ticks))
+            target_ask = target_bid + 1
 
         # 1. Pull stale background quotes
         if stale_pull_frac > 0.0:

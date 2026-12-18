@@ -116,3 +116,83 @@ def test_obi_and_microprice_exact() -> None:
     assert abs(obi - 0.5) < 1e-12
     # micro = (10000*10 + 10001*30) / 40 = 10000.75
     assert abs(micro - 10_000.75) < 1e-12
+
+
+def test_replenish_around_fair_maintains_one_tick_spread_off_integers() -> None:
+    """Off-integer fair values must bracket a 1-tick spread, widening to 2 ticks only near integers."""
+    rng = random.Random(123)
+    for fair in (10_000.25, 10_000.35, 10_000.50, 10_000.75):
+        lob = IntegerTickLOB(initial_mid_tick=10_000, base_depth=14)
+        lob.bg_bids.clear()
+        lob.bg_asks.clear()
+        lob.replenish_around_fair(fair, rng)
+        lob.assert_invariants()
+        assert lob.spread_ticks == 1, f"Expected 1-tick spread for fair={fair}, got {lob.spread_ticks}"
+        assert lob.best_bid <= fair <= lob.best_ask
+
+    # Right on an integer tick, a transient 2-tick bracket [tick-1, tick+1] is allowed
+    lob_int = IntegerTickLOB(initial_mid_tick=10_000, base_depth=14)
+    lob_int.bg_bids.clear()
+    lob_int.bg_asks.clear()
+    lob_int.replenish_around_fair(10_000.0, rng)
+    lob_int.assert_invariants()
+    assert lob_int.best_bid == 9_999
+    assert lob_int.best_ask == 10_001
+    assert lob_int.spread_ticks == 2
+
+
+def test_cancel_background_limit_exact_hypergeometric_unbiased() -> None:
+    """Uniform background cancels (front_bias=0) must be exact Hypergeometric (unbiased E[c_ahead])."""
+    rng = random.Random(2026)
+    n_trials = 4000
+    ahead_cancelled = 0
+    for _ in range(n_trials):
+        lob = IntegerTickLOB(initial_mid_tick=10_000, base_depth=1)
+        lob.place_or_replace_maker(BID, 10_000, 1, time=0.0)
+        lob.add_background_limit(BID, 10_000, 4)
+        # q_ahead=1, q_behind=4, bg=5; cancelling 4 units without replacement -> P(c_ahead=1) = 4/5 = 0.8
+        lob.cancel_background_limit(BID, 10_000, 4, rng, front_bias=0.0)
+        assert lob.maker_bid is not None
+        ahead_cancelled += 1 - lob.maker_bid.q_ahead
+        lob.assert_invariants()
+
+    emp_mean = ahead_cancelled / n_trials
+    # True Hypergeometric mean = 0.80, SE = sqrt(0.8*0.2/4000) = 0.00632 -> 4 SE = 0.0253
+    assert abs(emp_mean - 0.80) < 0.03, f"Expected unbiased Hypergeometric mean 0.80, got {emp_mean:.4f}"
+
+
+def test_execute_market_order_full_wipeout_anchors_beyond_swept_price() -> None:
+    """Wiping out an entire book side must replenish beyond the last swept price, never backwards."""
+    lob = IntegerTickLOB(initial_mid_tick=10_000, num_levels=3, base_depth=5)
+    # Asks at 10001 (5), 10002 (7), 10003 (9) -> total 21 lots
+    fills = lob.execute_market_order(BID, 25, time=1.0)
+    assert fills == []
+    lob.assert_invariants()
+    assert lob.best_ask >= 10_004, f"Replenished ask moved backwards to {lob.best_ask}"
+
+    lob2 = IntegerTickLOB(initial_mid_tick=10_000, num_levels=3, base_depth=5)
+    # Bids at 10000 (5), 9999 (7), 9998 (9) -> total 21 lots
+    fills2 = lob2.execute_market_order(ASK, 25, time=1.0)
+    assert fills2 == []
+    lob2.assert_invariants()
+    assert lob2.best_bid <= 9_997, f"Replenished bid moved backwards to {lob2.best_bid}"
+
+
+def test_multi_level_sweep_hits_deep_maker_in_strict_fifo_order() -> None:
+    """Multi-level sweep clears touch completely before reaching a deeper resting maker."""
+    lob = IntegerTickLOB(initial_mid_tick=10_000, num_levels=4, base_depth=5)
+    # Touch ask 10001 has 5; level 2 ask 10002 has 7. Place maker ask of qty 3 at 10002.
+    lob.place_or_replace_maker(ASK, 10_002, 3, time=0.0)
+    lob.add_background_limit(ASK, 10_002, 4)
+    assert lob.maker_ask is not None
+    assert (lob.maker_ask.q_ahead, lob.maker_ask.qty, lob.maker_ask.q_behind) == (7, 3, 4)
+
+    # Sweep 14 lots: 5 @ 10001 + 7 ahead @ 10002 + 2 of maker's 3 @ 10002
+    fills = lob.execute_market_order(BID, 14, time=1.0)
+    assert len(fills) == 1
+    assert fills[0].price_tick == 10_002
+    assert fills[0].qty == 2
+    assert lob.maker_ask is not None
+    assert (lob.maker_ask.q_ahead, lob.maker_ask.qty, lob.maker_ask.q_behind) == (0, 1, 4)
+    lob.assert_invariants()
+

@@ -121,3 +121,55 @@ def test_online_hawkes_tracker_matches_exact_kernel() -> None:
 def test_hawkes_rejects_nonstationary_params() -> None:
     with pytest.raises(ValueError, match="non-stationary"):
         HawkesParams(mu_buy=1.0, mu_sell=1.0, alpha_self=1.5, alpha_cross=0.6, beta=2.0)
+
+
+def test_online_hawkes_tracker_rejects_backwards_time() -> None:
+    params = HawkesParams.from_target_rate(1.5, rho=0.6, beta=2.0, self_share=0.85)
+    tracker = OnlineHawkesTracker(params)
+    tracker.decay_to(2.0)
+    with pytest.raises(ValueError, match="non-decreasing"):
+        tracker.decay_to(1.5)
+
+
+def test_hawkes_bivariate_per_side_time_rescaling_exp1() -> None:
+    """Verify per-dimension compensators (buy and sell separately) both follow Exp(1)."""
+    params = HawkesParams.from_target_rate(1.5, rho=0.65, beta=2.0, self_share=0.88)
+    events = BivariateHawkesProcess(params).simulate(
+        horizon=3000.0, rng=random.Random(909), burn_in=0.0
+    )
+
+    # Integrate lambda_b(u) between consecutive BUY events and lambda_s(u) between consecutive SELL events
+    inc_buy: list[float] = []
+    inc_sell: list[float] = []
+    acc_b = 0.0
+    acc_s = 0.0
+    t_prev = 0.0
+    r_b = 0.0
+    r_s = 0.0
+    a_s, a_c, beta = params.alpha_self, params.alpha_cross, params.beta
+
+    for t_k, side in events:
+        dt = t_k - t_prev
+        decay = math.exp(-beta * dt)
+        factor = (1.0 - decay) / beta
+        acc_b += params.mu_buy * dt + (a_s * r_b + a_c * r_s) * factor
+        acc_s += params.mu_sell * dt + (a_c * r_b + a_s * r_s) * factor
+        r_b *= decay
+        r_s *= decay
+        if side == BUY:
+            inc_buy.append(acc_b)
+            acc_b = 0.0
+            r_b += 1.0
+        else:
+            inc_sell.append(acc_s)
+            acc_s = 0.0
+            r_s += 1.0
+        t_prev = t_k
+
+    for label, arr in (("buy", np.array(inc_buy)), ("sell", np.array(inc_sell))):
+        assert arr.size > 3000
+        assert abs(float(np.mean(arr)) - 1.0) < 0.035, f"{label} mean={np.mean(arr):.4f}"
+        ks_d = _ks_stat_exp1(arr)
+        crit_01 = 1.63 / math.sqrt(arr.size)
+        assert ks_d < crit_01, f"{label} KS={ks_d:.4f} >= crit={crit_01:.4f}"
+

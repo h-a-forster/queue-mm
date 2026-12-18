@@ -41,6 +41,7 @@ def main() -> None:
             f"Sh={s['annualized_sharpe']:+5.2f} Loss={s['pct_losing_sessions']:4.1f}% "
             f"Spr={s['gross_spread_mean']:+.3f} Adv5={s['adverse_selection_5s_mean']:+.3f} "
             f"InvSD={s['inventory_std_mean']:.2f} Tox={s['toxic_fill_pct_mean']:4.1f}% "
+            f"CR={s['cancel_replace_mean']:4.0f} TotC={s['total_cancel_mean']:4.0f} "
             f"MaxErr={s['max_conservation_error']:.1e}"
         )
 

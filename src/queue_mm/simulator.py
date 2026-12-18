@@ -39,7 +39,7 @@ class SimConfig:
     tick_size: float = 0.01
     initial_mid_tick: int = 10_000
     num_levels: int = 6
-    base_depth: int = 14
+    base_depth: int = 12
     maker_fee: float = -0.0001  # -$0.0001 rebate (-0.01 ticks) per lot
     taker_fee: float = 0.0030  # +$0.0030 fee (+0.30 ticks) per lot
 
@@ -52,13 +52,13 @@ class SimConfig:
 
     # Benign aggressive order size & mild permanent impact
     benign_size_mean: float = 3.5
-    benign_impact_per_lot: float = 0.036  # ticks per lot of aggressive flow
+    benign_impact_per_lot: float = 0.030  # ticks per lot of aggressive flow
 
     # Latent fair-value diffusion & discrete informed jumps + toxic sweeps
-    fair_diffusion_ticks_per_sqrt_s: float = 0.20
-    jump_rate_per_s: float = 0.14  # ~14 informed jumps per 100s session
-    jump_size_min_ticks: float = 2.2
-    jump_size_max_ticks: float = 4.2
+    fair_diffusion_ticks_per_sqrt_s: float = 0.16
+    jump_rate_per_s: float = 0.12  # ~12 informed jumps per 100s session
+    jump_size_min_ticks: float = 1.8
+    jump_size_max_ticks: float = 3.2
     sweep_children_min: int = 3
     sweep_children_max: int = 5
     sweep_child_mean_gap_s: float = 0.028  # ~28 ms between child orders
@@ -66,7 +66,7 @@ class SimConfig:
     sweep_child_size_max: int = 10
 
     # Background LP arrival/cancel cadence & maker heartbeat
-    lp_event_rate_per_s: float = 3.0
+    lp_event_rate_per_s: float = 4.5
     heartbeat_dt_s: float = 0.40
 
     # Maker cancel/replace propagation latency in milliseconds
@@ -96,50 +96,79 @@ def run_simulation(
     check_invariants: bool = False,
 ) -> PathAttribution:
     """Run one complete continuous-time FIFO LOB session and return exact P&L attribution."""
-    rng = random.Random(seed)
+    # Dedicated deterministic sub-streams preserve exact Common Random Numbers (CRN)
+    # across policies and latencies: exogenous arrivals, jump/sweep shocks, and fair-value
+    # diffusion never desynchronize due to endogenous maker actions or book maintenance.
+    rng_exog = random.Random(seed)
+    rng_diff = random.Random((seed ^ 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF)
+    rng_book = random.Random((seed ^ 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF)
     T = config.horizon_s
     latency_s = max(0.0, config.latency_ms) * 1e-3
 
-    # 1. Pre-generate bivariate Hawkes aggressive order arrivals (exact Ogata thinning)
+    # 1. Pre-generate bivariate Hawkes aggressive order arrivals & sizes (exact Ogata thinning)
     h_params = config.hawkes_params()
     hawkes_events = BivariateHawkesProcess(h_params).simulate(
-        T, rng, burn_in=config.hawkes_burn_in_s
+        T, rng_exog, burn_in=config.hawkes_burn_in_s
     )
+    hawkes_with_sizes = [
+        (t_ev, side, _sample_benign_size(config.benign_size_mean, rng_exog))
+        for t_ev, side in hawkes_events
+    ]
 
-    # 2. Pre-generate Poisson information jump times
-    jump_times: list[float] = []
+    # 2. Pre-generate Poisson information jumps and their exogenous toxic-sweep child schedules
+    jump_records: list[tuple[float, int, float, list[tuple[float, int, int]]]] = []
     if config.jump_rate_per_s > 0.0:
         tj = 0.0
         while True:
-            u = max(1e-15, rng.random())
+            u = max(1e-15, rng_exog.random())
             tj += -math.log(u) / config.jump_rate_per_s
             if tj >= T:
                 break
-            jump_times.append(tj)
+            direction = BUY if rng_exog.random() < 0.5 else SELL
+            jump_mag = rng_exog.uniform(config.jump_size_min_ticks, config.jump_size_max_ticks)
+            n_children = rng_exog.randint(config.sweep_children_min, config.sweep_children_max)
+            children: list[tuple[float, int, int]] = []
+            t_child = tj + rng_exog.uniform(0.008, 0.016)  # 8-16 ms initial informed sweep arrival
+            for child_idx in range(n_children):
+                if t_child >= T:
+                    break
+                c_size = rng_exog.randint(config.sweep_child_size_min, config.sweep_child_size_max)
+                if child_idx == 0:
+                    c_size = max(3, c_size // 2)
+                children.append((t_child, c_size, child_idx))
+                u_gap = max(1e-12, rng_exog.random())
+                t_child += -math.log(u_gap) * config.sweep_child_mean_gap_s
+            jump_records.append((tj, direction, jump_mag, children))
 
-    # 3. Pre-generate background LP book-update times (Poisson)
-    lp_times: list[float] = []
+    # 3. Pre-generate background LP book-update events (Poisson) & random add/cancel payloads
+    lp_records: list[tuple[float, int, bool, int]] = []
     if config.lp_event_rate_per_s > 0.0:
         tl = 0.0
         while True:
-            u = max(1e-15, rng.random())
+            u = max(1e-15, rng_exog.random())
             tl += -math.log(u) / config.lp_event_rate_per_s
             if tl >= T:
                 break
-            lp_times.append(tl)
+            lp_side = BID if rng_exog.random() < 0.5 else ASK
+            lp_is_add = rng_exog.random() < 0.5
+            lp_qty = rng_exog.randint(2, 6)
+            lp_records.append((tl, lp_side, lp_is_add, lp_qty))
 
     # 4. Initialize priority queue of discrete events: (time, seq, etype, payload)
     heap: list[tuple[float, int, int, object]] = []
     seq = 0
 
-    for t_ev, side in hawkes_events:
-        heapq.heappush(heap, (t_ev, seq, _EVT_HAWKES_TRADE, side))
+    for t_ev, side, qty in hawkes_with_sizes:
+        heapq.heappush(heap, (t_ev, seq, _EVT_HAWKES_TRADE, (side, qty)))
         seq += 1
-    for t_ev in jump_times:
-        heapq.heappush(heap, (t_ev, seq, _EVT_INFO_JUMP, None))
+    for t_ev, direction, jump_mag, children in jump_records:
+        heapq.heappush(heap, (t_ev, seq, _EVT_INFO_JUMP, (direction, jump_mag)))
         seq += 1
-    for t_ev in lp_times:
-        heapq.heappush(heap, (t_ev, seq, _EVT_LP_BOOK, None))
+        for t_child, c_size, child_idx in children:
+            heapq.heappush(heap, (t_child, seq, _EVT_TOXIC_CHILD, (direction, c_size, child_idx)))
+            seq += 1
+    for t_ev, lp_side, lp_is_add, lp_qty in lp_records:
+        heapq.heappush(heap, (t_ev, seq, _EVT_LP_BOOK, (lp_side, lp_is_add, lp_qty)))
         seq += 1
     if config.heartbeat_dt_s > 0.0:
         th = config.heartbeat_dt_s
@@ -201,7 +230,9 @@ def run_simulation(
         dt = t_now - last_fair_time
         if dt > 0.0:
             if config.fair_diffusion_ticks_per_sqrt_s > 0.0:
-                fair_ticks += rng.gauss(0.0, config.fair_diffusion_ticks_per_sqrt_s * math.sqrt(dt))
+                fair_ticks += rng_diff.gauss(
+                    0.0, config.fair_diffusion_ticks_per_sqrt_s * math.sqrt(dt)
+                )
             last_fair_time = t_now
 
     def apply_fills(new_fills: list[FillEvent], t_now: float) -> None:
@@ -304,7 +335,10 @@ def run_simulation(
         if t_now >= T:
             break
 
-        advance_fair_diffusion(t_now)
+        # Advance exogenous fair-value diffusion ONLY on exogenous events so maker actions
+        # never perturb the shared Brownian sample path across compared policies/latencies.
+        if etype != _EVT_MAKER_ACTION:
+            advance_fair_diffusion(t_now)
 
         if etype == _EVT_MAKER_ACTION:
             side, price, qty, force_rep, msg_seq = payload  # type: ignore[misc]
@@ -317,20 +351,18 @@ def run_simulation(
             record_mid(t_now)
 
         elif etype == _EVT_HAWKES_TRADE:
-            aggressor_side: int = payload  # type: ignore[assignment]
-            qty = _sample_benign_size(config.benign_size_mean, rng)
+            aggressor_side, qty = payload  # type: ignore[misc]
             new_f = lob.execute_market_order(aggressor_side, qty, t_now, is_toxic_sweep=False)
             apply_fills(new_f, t_now)
             # Mild permanent impact from aggressive order flow
             fair_ticks += aggressor_side * config.benign_impact_per_lot * qty
-            # Public trade tape updates maker's online Hawkes intensity tracker
+            # Public trade tape updates maker's online Hawkes intensity tracker (uniform public weight)
             tracker.observe_trade(t_now, aggressor_side, weight=1.0)
             record_mid(t_now)
             evaluate_maker(t_now)
 
         elif etype == _EVT_INFO_JUMP:
-            direction = BUY if rng.random() < 0.5 else SELL
-            jump_mag = rng.uniform(config.jump_size_min_ticks, config.jump_size_max_ticks)
+            direction, jump_mag = payload  # type: ignore[misc]
             fair_ticks += direction * jump_mag
 
             # Fast co-located background LPs immediately cancel a fraction of their stale
@@ -340,42 +372,29 @@ def run_simulation(
             attacked_price = lob.best_ask if attacked_side == ASK else lob.best_bid
             bg_book = lob.bg_asks if attacked_side == ASK else lob.bg_bids
             bg_top = bg_book.get(attacked_price, 0)
+            did_public_pull = False
             if bg_top > 3:
                 pull_q = max(1, int(round((bg_top - 2) * 0.72)))
-                lob.cancel_background_limit(
-                    attacked_side, attacked_price, pull_q, rng, front_bias=0.45
+                cancelled = lob.cancel_background_limit(
+                    attacked_side, attacked_price, pull_q, rng_book, front_bias=0.45
                 )
+                did_public_pull = cancelled > 0
 
-            # Schedule a rapid multi-child informed toxic sweep targeting stale quotes
-            n_children = rng.randint(config.sweep_children_min, config.sweep_children_max)
-            t_child = t_now + rng.uniform(0.008, 0.016)  # 8-16 ms initial informed sweep arrival
-            for child_idx in range(n_children):
-                if t_child >= T:
-                    break
-                c_size = rng.randint(config.sweep_child_size_min, config.sweep_child_size_max)
-                if child_idx == 0:
-                    c_size = max(3, c_size // 2)
-                heapq.heappush(
-                    heap,
-                    (t_child, seq, _EVT_TOXIC_CHILD, (direction, c_size, child_idx)),
-                )
-                seq += 1
-                u_gap = max(1e-12, rng.random())
-                t_child += -math.log(u_gap) * config.sweep_child_mean_gap_s
-
-            record_mid(t_now)
-            evaluate_maker(t_now)
+            # Strictly causal: wake up the maker ONLY if a public LOB cancellation occurred.
+            if did_public_pull:
+                record_mid(t_now)
+                evaluate_maker(t_now)
 
         elif etype == _EVT_TOXIC_CHILD:
             direction, c_size, child_idx = payload  # type: ignore[misc]
             new_f = lob.execute_market_order(direction, c_size, t_now, is_toxic_sweep=True)
             apply_fills(new_f, t_now)
-            # Informed sweep prints appear on public tape and excite online Hawkes estimate
-            tracker.observe_trade(t_now, direction, weight=1.50)
+            # Informed sweep prints appear on public tape identically to any other aggressive trade
+            tracker.observe_trade(t_now, direction, weight=1.0)
             # After child trade hits, background LPs pull remaining stale quotes and re-quote around new fair
             lob.replenish_around_fair(
                 fair_ticks,
-                rng,
+                rng_book,
                 stale_pull_frac=0.45 if child_idx == 0 else 0.70,
                 front_bias=0.40,
             )
@@ -384,18 +403,18 @@ def run_simulation(
 
         elif etype == _EVT_LP_BOOK:
             # Random benign top-of-book liquidity arrival/cancellation creating genuine OBI noise
-            side = BID if rng.random() < 0.5 else ASK
+            side, lp_is_add, lp_qty = payload  # type: ignore[misc]
             best_p = lob.best_bid if side == BID else lob.best_ask
-            if rng.random() < 0.5:
-                lob.add_background_limit(side, best_p, rng.randint(2, 6))
+            if lp_is_add:
+                lob.add_background_limit(side, best_p, lp_qty)
             else:
-                lob.cancel_background_limit(side, best_p, rng.randint(2, 6), rng, front_bias=0.0)
-            lob.replenish_around_fair(fair_ticks, rng, stale_pull_frac=0.35, front_bias=0.10)
+                lob.cancel_background_limit(side, best_p, lp_qty, rng_book, front_bias=0.0)
+            lob.replenish_around_fair(fair_ticks, rng_book, stale_pull_frac=0.35, front_bias=0.10)
             record_mid(t_now)
             evaluate_maker(t_now)
 
         elif etype == _EVT_HEARTBEAT:
-            lob.replenish_around_fair(fair_ticks, rng, stale_pull_frac=0.30, front_bias=0.0)
+            lob.replenish_around_fair(fair_ticks, rng_book, stale_pull_frac=0.30, front_bias=0.0)
             record_mid(t_now)
             evaluate_maker(t_now)
 
@@ -422,4 +441,5 @@ def run_simulation(
         max_abs_inventory=max_abs_inventory,
         cancel_replace_count=lob.cancel_replace_count,
         queue_resets_same_price=lob.queue_resets_same_price,
+        cancel_count=lob.cancel_count,
     )

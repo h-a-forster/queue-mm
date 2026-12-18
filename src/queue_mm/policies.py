@@ -64,29 +64,26 @@ def _apply_hysteresis_bid(
     resting: RestingOrderView | None,
     hysteresis: float,
     best_ask: int,
-    *,
-    emergency_pull: bool = False,
-) -> tuple[int, bool]:
+) -> int:
     """Map continuous desired bid to integer tick with sticky-queue hysteresis.
 
     When resting at integer tick ``p_curr``:
-    - If ``emergency_pull`` is True, immediately re-quote to ``floor(target_bid_cont)``.
     - If ``hysteresis <= 0``, re-quote whenever ``floor(target_bid_cont) != p_curr``
       (and even small jitter across an integer boundary causes cancel/replace churn).
     - Otherwise hold ``p_curr`` whenever ``p_curr - hysteresis <= target_bid_cont < p_curr + 1 + hysteresis``.
     """
     cand = min(int(math.floor(target_bid_cont)), best_ask - 1)
-    if resting is None or emergency_pull:
-        return cand, False
+    if resting is None:
+        return cand
     p_curr = resting.price
     if p_curr >= best_ask:
-        return cand, False
+        return cand
     if hysteresis <= 0.0:
-        return cand, False
+        return cand
     # Retreat if target dropped more than h below resting quote; step up only if target >= p_curr + 1 + h
     if (p_curr - target_bid_cont) > hysteresis or (target_bid_cont - p_curr) >= (1.0 + hysteresis):
-        return cand, False
-    return p_curr, False
+        return cand
+    return p_curr
 
 
 def _apply_hysteresis_ask(
@@ -94,21 +91,19 @@ def _apply_hysteresis_ask(
     resting: RestingOrderView | None,
     hysteresis: float,
     best_bid: int,
-    *,
-    emergency_pull: bool = False,
-) -> tuple[int, bool]:
+) -> int:
     """Symmetric sticky-queue hysteresis for resting ask orders."""
     cand = max(int(math.ceil(target_ask_cont)), best_bid + 1)
-    if resting is None or emergency_pull:
-        return cand, False
+    if resting is None:
+        return cand
     p_curr = resting.price
     if p_curr <= best_bid:
-        return cand, False
+        return cand
     if hysteresis <= 0.0:
-        return cand, False
+        return cand
     if (target_ask_cont - p_curr) > hysteresis or (p_curr - target_ask_cont) >= (1.0 + hysteresis):
-        return cand, False
-    return p_curr, False
+        return cand
+    return p_curr
 
 
 class NaiveFixedPolicy(QuotePolicy):
@@ -133,8 +128,8 @@ class AvellanedaStoikovPolicy(QuotePolicy):
     Half-spread:       d_t = 0.5 * gamma * sigma^2 * tau + (1/gamma) * ln(1 + gamma / kappa)
 
     Calibrated to the stationary Poisson baseline (rho = 0, no informed sweeps), so it
-    quotes actively near the touch with moderate Poisson-optimal inventory skew, while
-    remaining blind to OBI/microprice, Hawkes clustering, and FIFO queue-priority churn.
+    quotes actively at the touch with Poisson-optimal inventory skew, while remaining
+    blind to OBI/microprice, Hawkes clustering, and FIFO queue-priority churn.
     """
 
     name = "as-textbook"
@@ -174,10 +169,10 @@ class OBISkewPolicy(QuotePolicy):
         self,
         quote_size: int = 1,
         obi_weight: float = 0.40,
-        inv_skew_per_lot: float = 0.11,
+        inv_skew_per_lot: float = 0.12,
         base_half_spread: float = 0.35,
-        obi_widen_threshold: float = 0.42,
-        obi_widen_slope: float = 1.9,
+        obi_widen_threshold: float = 0.40,
+        obi_widen_slope: float = 1.8,
         hysteresis: float = 0.0,
         max_inventory: int | None = None,
     ) -> None:
@@ -201,8 +196,8 @@ class OBISkewPolicy(QuotePolicy):
         target_bid = reservation - self.base_half_spread - bid_widen
         target_ask = reservation + self.base_half_spread + ask_widen
 
-        bid_p, _ = _apply_hysteresis_bid(target_bid, obs.resting_bid, self.hysteresis, obs.best_ask)
-        ask_p, _ = _apply_hysteresis_ask(target_ask, obs.resting_ask, self.hysteresis, obs.best_bid)
+        bid_p = _apply_hysteresis_bid(target_bid, obs.resting_bid, self.hysteresis, obs.best_ask)
+        ask_p = _apply_hysteresis_ask(target_ask, obs.resting_ask, self.hysteresis, obs.best_bid)
 
         bid_q = self.quote_size
         ask_q = self.quote_size
@@ -221,7 +216,7 @@ class OBISkewPolicy(QuotePolicy):
 
 
 class HawkesToxicPolicy(QuotePolicy):
-    """Microprice + inventory skew + online Hawkes intensity imbalance defense (zero hysteresis)."""
+    """Exact nested extension of OBISkewPolicy adding online public Hawkes defense (zero hysteresis)."""
 
     name = "hawkes-toxic"
 
@@ -231,53 +226,56 @@ class HawkesToxicPolicy(QuotePolicy):
         obi_weight: float = 0.40,
         inv_skew_per_lot: float = 0.12,
         base_half_spread: float = 0.35,
-        hawkes_skew_weight: float = 0.35,
-        hawkes_widen_threshold: float = 1.60,
-        hawkes_widen_slope: float = 0.75,
-        hawkes_pull_ratio: float = 2.30,
-        obi_pull_threshold: float = 0.60,
+        obi_widen_threshold: float = 0.40,
+        obi_widen_slope: float = 1.8,
+        hawkes_widen_threshold: float = 1.65,
+        hawkes_widen_slope: float = 0.50,
+        hawkes_pull_ratio: float = 2.90,
     ) -> None:
         self.quote_size = quote_size
         self.obi_weight = obi_weight
         self.inv_skew_per_lot = inv_skew_per_lot
         self.base_half_spread = base_half_spread
-        self.hawkes_skew_weight = hawkes_skew_weight
+        self.obi_widen_threshold = obi_widen_threshold
+        self.obi_widen_slope = obi_widen_slope
         self.hawkes_widen_threshold = hawkes_widen_threshold
         self.hawkes_widen_slope = hawkes_widen_slope
         self.hawkes_pull_ratio = hawkes_pull_ratio
-        self.obi_pull_threshold = obi_pull_threshold
 
     def decide(self, obs: MarketObservation) -> QuoteDecision:
         base = max(obs.hawkes_baseline, 0.25)
         buy_ratio = obs.hawkes_buy / base
         sell_ratio = obs.hawkes_sell / base
-        buy_surge = max(0.0, buy_ratio - self.hawkes_widen_threshold)
-        sell_surge = max(0.0, sell_ratio - self.hawkes_widen_threshold)
-        flow_imbalance = (obs.hawkes_buy - obs.hawkes_sell) / (obs.hawkes_buy + obs.hawkes_sell + 1e-9)
-
-        fair_est = (
-            obs.microprice_ticks
-            + self.obi_weight * obs.obi
-            + self.hawkes_skew_weight * flow_imbalance
+        buy_surge = (
+            max(0.0, buy_ratio - self.hawkes_widen_threshold)
+            if obs.hawkes_buy > 1.25 * obs.hawkes_sell
+            else 0.0
         )
+        sell_surge = (
+            max(0.0, sell_ratio - self.hawkes_widen_threshold)
+            if obs.hawkes_sell > 1.25 * obs.hawkes_buy
+            else 0.0
+        )
+
+        fair_est = obs.microprice_ticks + self.obi_weight * obs.obi
         reservation = fair_est - self.inv_skew_per_lot * obs.inventory
 
-        # Asymmetric widening only on genuinely elevated Hawkes / OBI pressure
-        ask_widen = self.hawkes_widen_slope * buy_surge + max(0.0, obs.obi - 0.42) * 1.8
-        bid_widen = self.hawkes_widen_slope * sell_surge + max(0.0, -obs.obi - 0.42) * 1.8
+        # Asymmetric widening on elevated directional Hawkes or OBI pressure
+        ask_widen = (
+            self.hawkes_widen_slope * buy_surge
+            + max(0.0, obs.obi - self.obi_widen_threshold) * self.obi_widen_slope
+        )
+        bid_widen = (
+            self.hawkes_widen_slope * sell_surge
+            + max(0.0, -obs.obi - self.obi_widen_threshold) * self.obi_widen_slope
+        )
 
         target_bid = reservation - self.base_half_spread - bid_widen
         target_ask = reservation + self.base_half_spread + ask_widen
 
-        # Pull attacked side during acute directional Hawkes/OBI sweeps
-        pull_ask = (
-            (buy_ratio >= self.hawkes_pull_ratio and obs.hawkes_buy > 1.35 * obs.hawkes_sell)
-            or (obs.obi >= self.obi_pull_threshold)
-        )
-        pull_bid = (
-            (sell_ratio >= self.hawkes_pull_ratio and obs.hawkes_sell > 1.35 * obs.hawkes_buy)
-            or (obs.obi <= -self.obi_pull_threshold)
-        )
+        # Pull attacked side during acute directional Hawkes bursts
+        pull_ask = buy_ratio >= self.hawkes_pull_ratio and obs.hawkes_buy > 1.45 * obs.hawkes_sell
+        pull_bid = sell_ratio >= self.hawkes_pull_ratio and obs.hawkes_sell > 1.45 * obs.hawkes_buy
 
         bid_p = None if pull_bid else min(int(math.floor(target_bid)), obs.best_ask - 1)
         ask_p = None if pull_ask else max(int(math.ceil(target_ask)), obs.best_bid + 1)
@@ -291,11 +289,12 @@ class HawkesToxicPolicy(QuotePolicy):
 
 
 class QueueAwareFullPolicy(QuotePolicy):
-    """Full queue-priority-aware market maker:
+    """Full queue-priority-aware market maker (nested extension of HawkesToxicPolicy):
 
-    - OBI microprice anchor + inventory skew
-    - Online Hawkes intensity imbalance widener & emergency defensive pull
-    - Sticky-queue hysteresis ``hysteresis`` (+ front-of-queue retention bonus when benign)
+    - Shared OBI microprice anchor + inventory skew
+    - Online public Hawkes intensity imbalance widener & acute-burst defensive pull
+    - State-dependent sticky-queue hysteresis ``hysteresis`` (+ front-of-queue bonus during
+      benign flow, dropping to zero immediately under directional OBI/Hawkes/inventory pressure)
     - Hard inventory cap ``max_inventory`` to bound tail inventory risk
     """
 
@@ -305,15 +304,16 @@ class QueueAwareFullPolicy(QuotePolicy):
         self,
         quote_size: int = 1,
         obi_weight: float = 0.40,
-        inv_skew_per_lot: float = 0.14,
+        inv_skew_per_lot: float = 0.12,
         base_half_spread: float = 0.35,
-        hawkes_skew_weight: float = 0.35,
-        hawkes_widen_threshold: float = 1.60,
-        hawkes_widen_slope: float = 0.75,
-        hawkes_pull_ratio: float = 2.30,
-        obi_pull_threshold: float = 0.60,
-        hysteresis: float = 0.45,
-        front_queue_bonus: float = 0.25,
+        obi_widen_threshold: float = 0.40,
+        obi_widen_slope: float = 1.8,
+        hawkes_widen_threshold: float = 1.65,
+        hawkes_widen_slope: float = 0.50,
+        hawkes_pull_ratio: float = 2.90,
+        hysteresis: float = 0.20,
+        front_queue_bonus: float = 0.15,
+        obi_override_threshold: float = 0.28,
         max_inventory: int = 6,
         allow_emergency_override: bool = True,
     ) -> None:
@@ -321,13 +321,14 @@ class QueueAwareFullPolicy(QuotePolicy):
         self.obi_weight = obi_weight
         self.inv_skew_per_lot = inv_skew_per_lot
         self.base_half_spread = base_half_spread
-        self.hawkes_skew_weight = hawkes_skew_weight
+        self.obi_widen_threshold = obi_widen_threshold
+        self.obi_widen_slope = obi_widen_slope
         self.hawkes_widen_threshold = hawkes_widen_threshold
         self.hawkes_widen_slope = hawkes_widen_slope
         self.hawkes_pull_ratio = hawkes_pull_ratio
-        self.obi_pull_threshold = obi_pull_threshold
         self.hysteresis = hysteresis
         self.front_queue_bonus = front_queue_bonus
+        self.obi_override_threshold = obi_override_threshold
         self.max_inventory = max_inventory
         self.allow_emergency_override = allow_emergency_override
 
@@ -335,39 +336,55 @@ class QueueAwareFullPolicy(QuotePolicy):
         base = max(obs.hawkes_baseline, 0.25)
         buy_ratio = obs.hawkes_buy / base
         sell_ratio = obs.hawkes_sell / base
-        buy_surge = max(0.0, buy_ratio - self.hawkes_widen_threshold)
-        sell_surge = max(0.0, sell_ratio - self.hawkes_widen_threshold)
-        flow_imbalance = (obs.hawkes_buy - obs.hawkes_sell) / (obs.hawkes_buy + obs.hawkes_sell + 1e-9)
-
-        fair_est = (
-            obs.microprice_ticks
-            + self.obi_weight * obs.obi
-            + self.hawkes_skew_weight * flow_imbalance
+        buy_surge = (
+            max(0.0, buy_ratio - self.hawkes_widen_threshold)
+            if obs.hawkes_buy > 1.25 * obs.hawkes_sell
+            else 0.0
         )
+        sell_surge = (
+            max(0.0, sell_ratio - self.hawkes_widen_threshold)
+            if obs.hawkes_sell > 1.25 * obs.hawkes_buy
+            else 0.0
+        )
+
+        fair_est = obs.microprice_ticks + self.obi_weight * obs.obi
         reservation = fair_est - self.inv_skew_per_lot * obs.inventory
 
-        ask_widen = self.hawkes_widen_slope * buy_surge + max(0.0, obs.obi - 0.42) * 1.8
-        bid_widen = self.hawkes_widen_slope * sell_surge + max(0.0, -obs.obi - 0.42) * 1.8
+        ask_widen = (
+            self.hawkes_widen_slope * buy_surge
+            + max(0.0, obs.obi - self.obi_widen_threshold) * self.obi_widen_slope
+        )
+        bid_widen = (
+            self.hawkes_widen_slope * sell_surge
+            + max(0.0, -obs.obi - self.obi_widen_threshold) * self.obi_widen_slope
+        )
 
         target_bid = reservation - self.base_half_spread - bid_widen
         target_ask = reservation + self.base_half_spread + ask_widen
 
-        # Toxicity alarms: acute buy-side attack threatens ask; sell-side attack threatens bid
+        # Acute directional Hawkes burst alarm
         ask_toxic_alarm = (
-            (buy_ratio >= self.hawkes_pull_ratio and obs.hawkes_buy > 1.35 * obs.hawkes_sell)
-            or (obs.obi >= self.obi_pull_threshold)
+            buy_ratio >= self.hawkes_pull_ratio and obs.hawkes_buy > 1.45 * obs.hawkes_sell
         )
         bid_toxic_alarm = (
-            (sell_ratio >= self.hawkes_pull_ratio and obs.hawkes_sell > 1.35 * obs.hawkes_buy)
-            or (obs.obi <= -self.obi_pull_threshold)
+            sell_ratio >= self.hawkes_pull_ratio and obs.hawkes_sell > 1.45 * obs.hawkes_buy
         )
 
-        # Effective hysteresis: preserve front-of-queue priority strictly during benign flow;
-        # when allow_emergency_override is True, drop hysteresis to 0 on the attacked side
-        # as soon as OBI or Hawkes widening pressure builds so stale front-of-queue quotes
-        # step back immediately rather than getting swept.
-        bid_under_pressure = self.allow_emergency_override and (bid_widen > 0.15 or bid_toxic_alarm)
-        ask_under_pressure = self.allow_emergency_override and (ask_widen > 0.15 or ask_toxic_alarm)
+        # Preserve front-of-queue priority strictly during benign flow; when emergency override
+        # is enabled, drop hysteresis to 0 on the risk-increasing / attacked side as soon as
+        # OBI, Hawkes, or inventory pressure appears.
+        bid_under_pressure = self.allow_emergency_override and (
+            bid_widen > 0.0
+            or bid_toxic_alarm
+            or obs.obi <= -self.obi_override_threshold
+            or obs.inventory >= 2
+        )
+        ask_under_pressure = self.allow_emergency_override and (
+            ask_widen > 0.0
+            or ask_toxic_alarm
+            or obs.obi >= self.obi_override_threshold
+            or obs.inventory <= -2
+        )
 
         if bid_under_pressure:
             bid_h = 0.0
@@ -384,36 +401,22 @@ class QueueAwareFullPolicy(QuotePolicy):
                 ask_h += self.front_queue_bonus * (1.0 - obs.resting_ask.queue_fraction)
 
         # Hard inventory cap stops quoting the risk-increasing side
-        if obs.inventory >= self.max_inventory:
+        if obs.inventory >= self.max_inventory or (
+            self.allow_emergency_override and bid_toxic_alarm
+        ):
             bid_p: int | None = None
             bid_q = 0
-        elif self.allow_emergency_override and bid_toxic_alarm:
-            bid_p = None
-            bid_q = 0
         else:
-            bid_p, _ = _apply_hysteresis_bid(
-                target_bid,
-                obs.resting_bid,
-                bid_h,
-                obs.best_ask,
-                emergency_pull=False,
-            )
+            bid_p = _apply_hysteresis_bid(target_bid, obs.resting_bid, bid_h, obs.best_ask)
             bid_q = self.quote_size
 
-        if obs.inventory <= -self.max_inventory:
+        if obs.inventory <= -self.max_inventory or (
+            self.allow_emergency_override and ask_toxic_alarm
+        ):
             ask_p: int | None = None
             ask_q = 0
-        elif self.allow_emergency_override and ask_toxic_alarm:
-            ask_p = None
-            ask_q = 0
         else:
-            ask_p, _ = _apply_hysteresis_ask(
-                target_ask,
-                obs.resting_ask,
-                ask_h,
-                obs.best_bid,
-                emergency_pull=False,
-            )
+            ask_p = _apply_hysteresis_ask(target_ask, obs.resting_ask, ask_h, obs.best_bid)
             ask_q = self.quote_size
 
         return QuoteDecision(bid_price=bid_p, bid_qty=bid_q, ask_price=ask_p, ask_qty=ask_q)
