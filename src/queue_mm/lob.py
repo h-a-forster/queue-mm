@@ -67,6 +67,7 @@ class RestingOrder:
     q_behind: int
     placed_time: float
     initial_q_ahead: int
+    initial_level_depth: int = 0
 
     @property
     def queue_fraction(self) -> float:
@@ -109,6 +110,12 @@ class FillEvent:
     fee: float  # dollars: positive = paid, negative = rebate earned
     is_toxic_sweep: bool = False
     q_ahead_at_place: int = 0
+    level_depth_at_place: int = 0
+    q_ahead_before_trade: int = 0
+    q_behind_at_fill: int = 0
+    quote_age_s: float = 0.0
+    in_hawkes_burst: bool = False
+    obi_before_trade: float = 0.0
 
 
 class IntegerTickLOB:
@@ -389,6 +396,7 @@ class IntegerTickLOB:
                 q_behind=0,
                 placed_time=time,
                 initial_q_ahead=q_ahead,
+                initial_level_depth=q_ahead + rem_qty,
             )
             self._next_order_id += 1
             if side == BID:
@@ -468,6 +476,8 @@ class IntegerTickLOB:
         time: float,
         *,
         is_toxic_sweep: bool = False,
+        in_hawkes_burst: bool = False,
+        obi_before_trade: float = 0.0,
     ) -> list[FillEvent]:
         """Execute an aggressive market order strictly in FIFO price-time priority.
 
@@ -503,6 +513,8 @@ class IntegerTickLOB:
 
                 if self.maker_ask is not None and self.maker_ask.price == p:
                     m = self.maker_ask
+                    q_ahead_before = m.q_ahead
+                    q_behind_now = m.q_behind
                     if m.q_ahead > 0:
                         hit_a = min(qty_rem, m.q_ahead)
                         m.q_ahead -= hit_a
@@ -525,6 +537,12 @@ class IntegerTickLOB:
                                 fee=hit_m * self.maker_fee,
                                 is_toxic_sweep=is_toxic_sweep,
                                 q_ahead_at_place=m.initial_q_ahead,
+                                level_depth_at_place=m.initial_level_depth,
+                                q_ahead_before_trade=q_ahead_before,
+                                q_behind_at_fill=q_behind_now,
+                                quote_age_s=max(0.0, time - m.placed_time),
+                                in_hawkes_burst=in_hawkes_burst,
+                                obi_before_trade=obi_before_trade,
                             )
                         )
                         if m.qty == 0:
@@ -558,6 +576,8 @@ class IntegerTickLOB:
 
                 if self.maker_bid is not None and self.maker_bid.price == p:
                     m = self.maker_bid
+                    q_ahead_before = m.q_ahead
+                    q_behind_now = m.q_behind
                     if m.q_ahead > 0:
                         hit_a = min(qty_rem, m.q_ahead)
                         m.q_ahead -= hit_a
@@ -580,6 +600,12 @@ class IntegerTickLOB:
                                 fee=hit_m * self.maker_fee,
                                 is_toxic_sweep=is_toxic_sweep,
                                 q_ahead_at_place=m.initial_q_ahead,
+                                level_depth_at_place=m.initial_level_depth,
+                                q_ahead_before_trade=q_ahead_before,
+                                q_behind_at_fill=q_behind_now,
+                                quote_age_s=max(0.0, time - m.placed_time),
+                                in_hawkes_burst=in_hawkes_burst,
+                                obi_before_trade=obi_before_trade,
                             )
                         )
                         if m.qty == 0:

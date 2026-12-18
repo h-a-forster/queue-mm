@@ -72,7 +72,12 @@ class SimConfig:
     # Maker cancel/replace propagation latency in milliseconds
     latency_ms: float = 5.0
 
+    # Optional explicit calibrated Hawkes parameters (overrides symmetric from_target_rate)
+    custom_hawkes_params: HawkesParams | None = None
+
     def hawkes_params(self) -> HawkesParams:
+        if self.custom_hawkes_params is not None:
+            return self.custom_hawkes_params
         return HawkesParams.from_target_rate(
             target_rate_per_side=self.target_rate_per_side,
             rho=self.hawkes_rho,
@@ -94,6 +99,7 @@ def run_simulation(
     seed: int,
     *,
     check_invariants: bool = False,
+    record_fill_details: bool = False,
 ) -> PathAttribution:
     """Run one complete continuous-time FIFO LOB session and return exact P&L attribution."""
     # Dedicated deterministic sub-streams preserve exact Common Random Numbers (CRN)
@@ -187,7 +193,11 @@ def run_simulation(
         taker_fee=config.taker_fee,
     )
     tracker = OnlineHawkesTracker(h_params)
-    hawkes_baseline = config.target_rate_per_side
+    hawkes_baseline = (
+        0.5 * h_params.stationary_total_intensity
+        if config.custom_hawkes_params is not None
+        else config.target_rate_per_side
+    )
 
     fair_ticks = config.initial_mid_tick + 0.5
     last_fair_time = 0.0
@@ -352,7 +362,18 @@ def run_simulation(
 
         elif etype == _EVT_HAWKES_TRADE:
             aggressor_side, qty = payload  # type: ignore[misc]
-            new_f = lob.execute_market_order(aggressor_side, qty, t_now, is_toxic_sweep=False)
+            lam_b_pre, lam_s_pre = tracker.decay_to(t_now)
+            att_lam = lam_b_pre if aggressor_side == BUY else lam_s_pre
+            in_burst = att_lam >= 1.65 * max(hawkes_baseline, 0.25)
+            obi_pre, _ = lob.obi_and_microprice()
+            new_f = lob.execute_market_order(
+                aggressor_side,
+                qty,
+                t_now,
+                is_toxic_sweep=False,
+                in_hawkes_burst=in_burst,
+                obi_before_trade=obi_pre,
+            )
             apply_fills(new_f, t_now)
             # Mild permanent impact from aggressive order flow
             fair_ticks += aggressor_side * config.benign_impact_per_lot * qty
@@ -387,7 +408,18 @@ def run_simulation(
 
         elif etype == _EVT_TOXIC_CHILD:
             direction, c_size, child_idx = payload  # type: ignore[misc]
-            new_f = lob.execute_market_order(direction, c_size, t_now, is_toxic_sweep=True)
+            lam_b_pre, lam_s_pre = tracker.decay_to(t_now)
+            att_lam = lam_b_pre if direction == BUY else lam_s_pre
+            in_burst = att_lam >= 1.65 * max(hawkes_baseline, 0.25)
+            obi_pre, _ = lob.obi_and_microprice()
+            new_f = lob.execute_market_order(
+                direction,
+                c_size,
+                t_now,
+                is_toxic_sweep=True,
+                in_hawkes_burst=in_burst,
+                obi_before_trade=obi_pre,
+            )
             apply_fills(new_f, t_now)
             # Informed sweep prints appear on public tape identically to any other aggressive trade
             tracker.observe_trade(t_now, direction, weight=1.0)
@@ -442,4 +474,5 @@ def run_simulation(
         cancel_replace_count=lob.cancel_replace_count,
         queue_resets_same_price=lob.queue_resets_same_price,
         cancel_count=lob.cancel_count,
+        record_fill_details=record_fill_details,
     )

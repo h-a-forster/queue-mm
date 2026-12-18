@@ -43,6 +43,30 @@ class HorizonDecomposition:
 
 
 @dataclass(frozen=True, slots=True)
+class FillDiagnostic:
+    """Per-fill queue-position, quote-age, burst-state, and post-fill markout record."""
+
+    time: float
+    side: int
+    qty: int
+    is_maker: bool
+    is_toxic_sweep: bool
+    in_hawkes_burst: bool
+    q_ahead_at_place: int
+    level_depth_at_place: int
+    initial_queue_quantile: float
+    q_ahead_before_trade: int
+    q_behind_at_fill: int
+    quote_age_s: float
+    obi_before_trade: float
+    gross_spread_ticks: float
+    markout_1s_ticks: float
+    markout_5s_ticks: float
+    markout_30s_ticks: float
+    net_edge_5s_ticks: float
+
+
+@dataclass(frozen=True, slots=True)
 class PathAttribution:
     """Complete exact P&L, markout curve, and risk attribution for a single simulated path."""
 
@@ -74,6 +98,7 @@ class PathAttribution:
     queue_resets_same_price: int
     cancel_count: int = 0
     total_cancel_count: int = 0
+    fill_diagnostics: tuple[FillDiagnostic, ...] = ()
 
 
 def mid_price_at(mid_times: list[float], mid_prices: list[float], query_time: float) -> float:
@@ -98,6 +123,7 @@ def compute_path_attribution(
     cancel_count: int = 0,
     markout_horizons: tuple[float, ...] = DEFAULT_MARKOUT_HORIZONS,
     conservation_tol: float = 1e-12,
+    record_fill_details: bool = False,
 ) -> PathAttribution:
     """Compute exact P&L decomposition and post-fill markout curves, asserting conservation."""
     if not mid_times or len(mid_times) != len(mid_prices):
@@ -189,6 +215,42 @@ def compute_path_attribution(
             markout_curve_ticks[tau] = 0.0
         gross_spread_per_lot_ticks = 0.0
 
+    fill_diags: list[FillDiagnostic] = []
+    if record_fill_details and fills:
+        inv_tick = 1.0 / tick_size
+        for f in fills:
+            m1 = mid_price_at(mid_times, mid_prices, min(f.time + 1.0, horizon_T))
+            m5 = mid_price_at(mid_times, mid_prices, min(f.time + 5.0, horizon_T))
+            m30 = mid_price_at(mid_times, mid_prices, min(f.time + 30.0, horizon_T))
+            gs_t = f.side * (f.mid_before - f.price) * inv_tick
+            mo1_t = f.side * (m1 - f.mid_before) * inv_tick
+            mo5_t = f.side * (m5 - f.mid_before) * inv_tick
+            mo30_t = f.side * (m30 - f.mid_before) * inv_tick
+            denom_depth = max(1, f.level_depth_at_place)
+            init_q_quant = f.q_ahead_at_place / denom_depth if f.level_depth_at_place > 0 else 0.0
+            fill_diags.append(
+                FillDiagnostic(
+                    time=f.time,
+                    side=f.side,
+                    qty=f.qty,
+                    is_maker=f.is_maker,
+                    is_toxic_sweep=f.is_toxic_sweep,
+                    in_hawkes_burst=f.in_hawkes_burst,
+                    q_ahead_at_place=f.q_ahead_at_place,
+                    level_depth_at_place=f.level_depth_at_place,
+                    initial_queue_quantile=init_q_quant,
+                    q_ahead_before_trade=f.q_ahead_before_trade,
+                    q_behind_at_fill=f.q_behind_at_fill,
+                    quote_age_s=f.quote_age_s,
+                    obi_before_trade=f.obi_before_trade,
+                    gross_spread_ticks=gs_t,
+                    markout_1s_ticks=mo1_t,
+                    markout_5s_ticks=mo5_t,
+                    markout_30s_ticks=mo30_t,
+                    net_edge_5s_ticks=gs_t + mo5_t,
+                )
+            )
+
     return PathAttribution(
         exact_total_pnl=exact_total_pnl,
         final_cash=cash,
@@ -214,4 +276,5 @@ def compute_path_attribution(
         queue_resets_same_price=queue_resets_same_price,
         cancel_count=cancel_count,
         total_cancel_count=cancel_replace_count + cancel_count,
+        fill_diagnostics=tuple(fill_diags),
     )

@@ -160,3 +160,31 @@ def test_conservation_adversarial_edge_cases() -> None:
     # For the t=99.5 fill with tau=5s and tau=30s clamped to T=100.0, inventory_drift_mtm(30s) must be 0
     assert abs(attr_late.decompositions[30.0].inventory_drift_mtm) < 1e-12
 
+
+def test_fill_queue_position_and_age_diagnostics_consistency() -> None:
+    """Per-fill queue-position, age, and markout diagnostics must match path-level aggregates."""
+    cfg = SimConfig(horizon_s=60.0, latency_ms=5.0)
+    policy = make_policy("queue-aware-full")
+    attr_fast = run_simulation(policy, cfg, seed=314, record_fill_details=False)
+    attr_det = run_simulation(policy, cfg, seed=314, record_fill_details=True)
+
+    # Recording fill diagnostics must never perturb simulation trajectory or P&L
+    assert attr_fast.exact_total_pnl == attr_det.exact_total_pnl
+    assert attr_fast.total_fills == attr_det.total_fills
+    assert attr_fast.fill_diagnostics == ()
+    assert len(attr_det.fill_diagnostics) == attr_det.total_fills > 0
+
+    tot_qty = sum(fd.qty for fd in attr_det.fill_diagnostics)
+    assert tot_qty == attr_det.total_volume
+    for fd in attr_det.fill_diagnostics:
+        assert fd.quote_age_s >= 0.0
+        assert fd.q_ahead_at_place >= 0
+        assert fd.q_ahead_before_trade >= 0
+        assert 0.0 <= fd.initial_queue_quantile <= 1.0
+        assert abs(fd.net_edge_5s_ticks - (fd.gross_spread_ticks + fd.markout_5s_ticks)) < 1e-12
+
+    # Volume-weighted 5s markout from per-fill diagnostics must match PathAttribution curve
+    w_mo5 = sum(fd.qty * fd.markout_5s_ticks for fd in attr_det.fill_diagnostics) / tot_qty
+    assert abs(w_mo5 - attr_det.markout_curve_ticks[5.0]) < 1e-11
+
+

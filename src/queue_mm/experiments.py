@@ -18,7 +18,7 @@ from typing import Any
 
 import numpy as np
 
-from queue_mm.accounting import DEFAULT_MARKOUT_HORIZONS, PathAttribution
+from queue_mm.accounting import DEFAULT_MARKOUT_HORIZONS, FillDiagnostic, PathAttribution
 from queue_mm.hawkes import (
     BivariateHawkesProcess,
     HawkesParams,
@@ -34,6 +34,11 @@ POLICY_ORDER: tuple[str, ...] = (
     "hawkes-toxic",
     "queue-aware-full",
 )
+EXP6_POLICIES: tuple[str, ...] = (
+    "naive-fixed",
+    "as-textbook",
+    "queue-aware-full",
+)
 HYSTERESIS_GRID: tuple[float, ...] = (0.0, 0.15, 0.25, 0.5, 1.0, 2.0)
 LATENCY_GRID_MS: tuple[int, ...] = (0, 5, 20, 50, 100, 250)
 HAWKES_RHO_GRID: tuple[float, ...] = (0.0, 0.3, 0.6, 0.8)
@@ -46,11 +51,14 @@ def derive_path_seeds(master_seed: int, n_paths: int) -> list[int]:
 
 
 def _run_worker_batch(
-    args: tuple[str, dict[str, Any], SimConfig, list[int]],
+    args: tuple[str, dict[str, Any], SimConfig, list[int], bool],
 ) -> list[PathAttribution]:
-    policy_name, policy_kwargs, cfg, seeds = args
+    policy_name, policy_kwargs, cfg, seeds, record_fill_details = args
     policy = make_policy(policy_name, **policy_kwargs)
-    return [run_simulation(policy, cfg, seed=s) for s in seeds]
+    return [
+        run_simulation(policy, cfg, seed=s, record_fill_details=record_fill_details)
+        for s in seeds
+    ]
 
 
 def run_monte_carlo(
@@ -61,18 +69,22 @@ def run_monte_carlo(
     policy_kwargs: dict[str, Any] | None = None,
     pool: ProcessPoolExecutor | None = None,
     max_workers: int | None = None,
+    record_fill_details: bool = False,
 ) -> list[PathAttribution]:
     """Run ``len(seeds)`` independent paths, optionally in parallel, preserving seed order."""
     kwargs = dict(policy_kwargs) if policy_kwargs else {}
     if pool is None or len(seeds) < 8:
         policy = make_policy(policy_name, **kwargs)
-        return [run_simulation(policy, cfg, seed=s) for s in seeds]
+        return [
+            run_simulation(policy, cfg, seed=s, record_fill_details=record_fill_details)
+            for s in seeds
+        ]
 
     n_workers = max_workers or (os.cpu_count() or 4)
     n_chunks = min(n_workers, len(seeds))
     chunk_size = math.ceil(len(seeds) / n_chunks)
     chunks = [seeds[i : i + chunk_size] for i in range(0, len(seeds), chunk_size)]
-    tasks = [(policy_name, kwargs, cfg, ch) for ch in chunks]
+    tasks = [(policy_name, kwargs, cfg, ch, record_fill_details) for ch in chunks]
     results: list[PathAttribution] = []
     for batch in pool.map(_run_worker_batch, tasks):
         results.extend(batch)
@@ -346,3 +358,255 @@ def run_all_experiments(
             )
 
     return all_results
+
+
+def run_exp5_real_btc_hawkes(
+    calibration_path: Path = Path("data/deribit_btc_perp_calibration.json"),
+    *,
+    n_paths: int = 400,
+    master_seed: int = 20261218,
+    output_dir: Path | None = None,
+    use_multiprocessing: bool = True,
+) -> dict[str, Any]:
+    """Exp 5: Evaluate all 5 quoting policies on real calibrated Deribit BTC-PERP Hawkes flow.
+
+    Also evaluates the exact rate-matched Poisson counterfactual (same buy/sell stationary
+    arrival rates, zero Hawkes self/cross-excitation) on the same CRN seed stream.
+    """
+    cal = json.loads(calibration_path.read_text(encoding="utf-8"))
+    mle = cal["hawkes_mle"]
+    cal_params = HawkesParams(
+        mu_buy=float(mle["mu_buy"]),
+        mu_sell=float(mle["mu_sell"]),
+        alpha_self=float(mle["alpha_self"]),
+        alpha_cross=float(mle["alpha_cross"]),
+        beta=float(mle["beta"]),
+    )
+    pois_params = HawkesParams(
+        mu_buy=cal_params.stationary_intensity_buy,
+        mu_sell=cal_params.stationary_intensity_sell,
+        alpha_self=0.0,
+        alpha_cross=0.0,
+        beta=1.0,
+    )
+
+    cfg_hawkes = SimConfig(custom_hawkes_params=cal_params)
+    cfg_poisson = SimConfig(custom_hawkes_params=pois_params)
+    exp5_seeds = derive_path_seeds(master_seed + 5, n_paths)
+
+    pool_cm = ProcessPoolExecutor() if use_multiprocessing else None
+    try:
+        pool = pool_cm.__enter__() if pool_cm is not None else None
+        hawkes_policies: dict[str, Any] = {}
+        poisson_policies: dict[str, Any] = {}
+        for pname in POLICY_ORDER:
+            attrs_h = run_monte_carlo(pname, cfg_hawkes, exp5_seeds, pool=pool)
+            hawkes_policies[pname] = summarize_paths(attrs_h)
+            attrs_p = run_monte_carlo(pname, cfg_poisson, exp5_seeds, pool=pool)
+            poisson_policies[pname] = summarize_paths(attrs_p)
+    finally:
+        if pool_cm is not None:
+            pool_cm.__exit__(None, None, None)
+
+    exp5: dict[str, Any] = {
+        "experiment": "exp5_real_btc_perp_hawkes",
+        "instrument": cal["instrument"],
+        "calibration_file": calibration_path.as_posix(),
+        "coalesce_ms": cal.get("coalesce_ms", 0.0),
+        "n_paths": n_paths,
+        "master_seed": master_seed + 5,
+        "tape_summary": cal["tape_summary"],
+        "order_book_end": cal["order_book_end"],
+        "hawkes_mle": mle,
+        "hawkes_mle_raw": cal.get("hawkes_mle_raw"),
+        "goodness_of_fit": cal["goodness_of_fit"],
+        "config_hawkes": asdict(cfg_hawkes),
+        "config_poisson": asdict(cfg_poisson),
+        "policies_calibrated_hawkes": hawkes_policies,
+        "policies_rate_matched_poisson": poisson_policies,
+    }
+
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "exp5.json").write_text(json.dumps(exp5, indent=2), encoding="utf-8")
+
+    return exp5
+
+
+def _summarize_fill_bucket(
+    bucket: list[FillDiagnostic],
+    total_fills: int,
+    label: str,
+) -> dict[str, Any]:
+    """Compute volume-weighted markout, net edge, and toxicity stats for a fill bucket."""
+    n = len(bucket)
+    if n == 0:
+        return {
+            "label": label,
+            "n_fills": 0,
+            "fill_share_pct": 0.0,
+            "total_volume": 0,
+            "mean_q_ahead_at_place": 0.0,
+            "mean_initial_queue_quantile": 0.0,
+            "mean_q_ahead_before_trade": 0.0,
+            "mean_quote_age_s": 0.0,
+            "gross_spread_ticks": 0.0,
+            "markout_1s_ticks": 0.0,
+            "markout_1s_ci95": 0.0,
+            "markout_5s_ticks": 0.0,
+            "markout_5s_ci95": 0.0,
+            "markout_30s_ticks": 0.0,
+            "markout_30s_ci95": 0.0,
+            "net_edge_5s_ticks": 0.0,
+            "net_edge_5s_ci95": 0.0,
+            "toxic_sweep_pct": 0.0,
+            "hawkes_burst_pct": 0.0,
+        }
+
+    qtys = np.array([f.qty for f in bucket], dtype=np.float64)
+    w = qtys / float(np.sum(qtys))
+
+    def _wmean_ci95(vals: np.ndarray) -> tuple[float, float]:
+        mean = float(np.dot(w, vals))
+        if n <= 1:
+            return mean, 0.0
+        var = float(np.dot(w, (vals - mean) ** 2))
+        n_eff = float((np.sum(qtys) ** 2) / np.sum(qtys * qtys))
+        se = math.sqrt(var / max(n_eff, 1.0))
+        return mean, 1.96 * se
+
+    mo1_m, mo1_ci = _wmean_ci95(np.array([f.markout_1s_ticks for f in bucket], dtype=np.float64))
+    mo5_m, mo5_ci = _wmean_ci95(np.array([f.markout_5s_ticks for f in bucket], dtype=np.float64))
+    mo30_m, mo30_ci = _wmean_ci95(np.array([f.markout_30s_ticks for f in bucket], dtype=np.float64))
+    net5_m, net5_ci = _wmean_ci95(np.array([f.net_edge_5s_ticks for f in bucket], dtype=np.float64))
+    gs_m, _ = _wmean_ci95(np.array([f.gross_spread_ticks for f in bucket], dtype=np.float64))
+
+    return {
+        "label": label,
+        "n_fills": n,
+        "fill_share_pct": (100.0 * n / total_fills) if total_fills > 0 else 0.0,
+        "total_volume": int(np.sum(qtys)),
+        "mean_q_ahead_at_place": float(np.mean([f.q_ahead_at_place for f in bucket])),
+        "mean_initial_queue_quantile": float(np.mean([f.initial_queue_quantile for f in bucket])),
+        "mean_q_ahead_before_trade": float(np.mean([f.q_ahead_before_trade for f in bucket])),
+        "mean_quote_age_s": float(np.mean([f.quote_age_s for f in bucket])),
+        "gross_spread_ticks": gs_m,
+        "markout_1s_ticks": mo1_m,
+        "markout_1s_ci95": mo1_ci,
+        "markout_5s_ticks": mo5_m,
+        "markout_5s_ci95": mo5_ci,
+        "markout_30s_ticks": mo30_m,
+        "markout_30s_ci95": mo30_ci,
+        "net_edge_5s_ticks": net5_m,
+        "net_edge_5s_ci95": net5_ci,
+        "toxic_sweep_pct": float(
+            100.0 * np.dot(w, np.array([1.0 if f.is_toxic_sweep else 0.0 for f in bucket]))
+        ),
+        "hawkes_burst_pct": float(
+            100.0 * np.dot(w, np.array([1.0 if f.in_hawkes_burst else 0.0 for f in bucket]))
+        ),
+    }
+
+
+def summarize_fill_queue_toxicity(fills: list[FillDiagnostic]) -> dict[str, Any]:
+    """Condition post-fill 1s/5s/30s markouts and toxicity on queue position, quote age, and regime."""
+    n_tot = len(fills)
+    init_bins = [
+        ("Shallow (0-5)", [f for f in fills if f.q_ahead_at_place <= 5]),
+        ("Normal (6-11)", [f for f in fills if 6 <= f.q_ahead_at_place <= 11]),
+        ("Deep (12-15)", [f for f in fills if 12 <= f.q_ahead_at_place <= 15]),
+        ("Very Deep (16+)", [f for f in fills if f.q_ahead_at_place >= 16]),
+    ]
+    age_bins = [
+        ("Fresh (<0.25s)", [f for f in fills if f.quote_age_s < 0.25]),
+        ("Young (0.25-1s)", [f for f in fills if 0.25 <= f.quote_age_s < 1.0]),
+        ("Seasoned (1-3s)", [f for f in fills if 1.0 <= f.quote_age_s < 3.0]),
+        ("Stale (3s+)", [f for f in fills if f.quote_age_s >= 3.0]),
+    ]
+    live_bins = [
+        ("Front (0)", [f for f in fills if f.q_ahead_before_trade == 0]),
+        ("Near (1-3)", [f for f in fills if 1 <= f.q_ahead_before_trade <= 3]),
+        ("Mid (4-7)", [f for f in fills if 4 <= f.q_ahead_before_trade <= 7]),
+        ("Back (8+)", [f for f in fills if f.q_ahead_before_trade >= 8]),
+    ]
+
+    def _is_stressed(f: FillDiagnostic) -> bool:
+        return f.in_hawkes_burst or (f.side * f.obi_before_trade < -0.25)
+
+    regime_bins = [
+        (
+            "Front | Calm",
+            [f for f in fills if f.q_ahead_before_trade <= 1 and not _is_stressed(f)],
+        ),
+        (
+            "Front | Stressed",
+            [f for f in fills if f.q_ahead_before_trade <= 1 and _is_stressed(f)],
+        ),
+        (
+            "Back | Calm",
+            [f for f in fills if f.q_ahead_before_trade >= 4 and not _is_stressed(f)],
+        ),
+        (
+            "Back | Stressed",
+            [f for f in fills if f.q_ahead_before_trade >= 4 and _is_stressed(f)],
+        ),
+    ]
+
+    return {
+        "overall": _summarize_fill_bucket(fills, n_tot, "All Fills"),
+        "by_initial_q_ahead": [_summarize_fill_bucket(b, n_tot, lbl) for lbl, b in init_bins],
+        "by_quote_age": [_summarize_fill_bucket(b, n_tot, lbl) for lbl, b in age_bins],
+        "by_live_q_ahead": [_summarize_fill_bucket(b, n_tot, lbl) for lbl, b in live_bins],
+        "by_queue_x_regime": [_summarize_fill_bucket(b, n_tot, lbl) for lbl, b in regime_bins],
+    }
+
+
+def run_exp6_queue_toxicity_paradox(
+    *,
+    n_paths: int = 400,
+    master_seed: int = 20261218,
+    output_dir: Path | None = None,
+    use_multiprocessing: bool = True,
+) -> dict[str, Any]:
+    """Exp 6: Queue-Position & Quote-Age Toxicity Paradox across naive, AS, and queue-aware policies."""
+    base_cfg = SimConfig()
+    exp6_seeds = derive_path_seeds(master_seed + 6, n_paths)
+
+    pool_cm = ProcessPoolExecutor() if use_multiprocessing else None
+    try:
+        pool = pool_cm.__enter__() if pool_cm is not None else None
+        policies_out: dict[str, Any] = {}
+        for pname in EXP6_POLICIES:
+            attrs = run_monte_carlo(
+                pname,
+                base_cfg,
+                exp6_seeds,
+                pool=pool,
+                record_fill_details=True,
+            )
+            path_summary = summarize_paths(attrs)
+            all_fills: list[FillDiagnostic] = []
+            for a in attrs:
+                all_fills.extend(a.fill_diagnostics)
+            policies_out[pname] = {
+                "path_summary": path_summary,
+                "queue_toxicity": summarize_fill_queue_toxicity(all_fills),
+            }
+    finally:
+        if pool_cm is not None:
+            pool_cm.__exit__(None, None, None)
+
+    exp6: dict[str, Any] = {
+        "experiment": "exp6_queue_toxicity_paradox",
+        "n_paths": n_paths,
+        "master_seed": master_seed + 6,
+        "config": asdict(base_cfg),
+        "policies_compared": list(EXP6_POLICIES),
+        "policies": policies_out,
+    }
+
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "exp6.json").write_text(json.dumps(exp6, indent=2), encoding="utf-8")
+
+    return exp6

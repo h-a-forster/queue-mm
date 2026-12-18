@@ -9,12 +9,14 @@ Textbook Avellaneda–Stoikov (2008) models market making as a continuous-price 
 3. **Informed Toxic Sweeps**: Discrete latent fair-value jumps trigger multi-child sweeps and fast-LP stale-quote cancellations that thin the attacked side *before* the displayed mid-price moves.
 4. **Execution Latency ($\delta$ ms)**: When cancel/replace messages spend $\delta$ ms in flight, defensive cancellations race against subsequent child orders of an informed sweep.
 
-Across **11,600 simulated continuous-time sessions** ($n = 400$ exact Common-Random-Number paired paths per configuration, verified to `< 4.2e-13` exact P&L conservation across every path and markout horizon; annualized Sharpe scales 100s session Sharpe by $\sqrt{252}$):
+Across **16,800 simulated continuous-time sessions** (42 configurations $\times$ $n = 400$ exact Common-Random-Number paired paths, verified to `< 4.6e-13` exact P&L conservation across every path and markout horizon; annualized Sharpe scales 100s session Sharpe by $\sqrt{252}$):
 
 - **Curing the Naive-LOB Trap (Exp 1)**: Mid-only policies lose money on a 1-tick FIFO book—`naive-fixed` (Sharpe **$-1.70$**, 5% CVaR $-\$3.219$) and `as-textbook` (Sharpe **$-4.89$**, net 5s edge $-0.059$ ticks/lot). Adding public OBI/microprice jumps Sharpe to **$+11.44$** (`obi-skew`), though with **363 cancellations/session**. `hawkes-toxic` cuts toxic fill share to the lowest level (**16.1%**) and tightest 5% CVaR ($-\$0.153$). `queue-aware-full` adds state-dependent sticky-queue hysteresis and an inventory cap: it matches `obi-skew` within 1 SE on session P&L ($+\$0.0778 \pm 0.0109$ vs $+\$0.0807 \pm 0.0110$, Sharpe **$+11.06$**) while achieving the **highest per-lot 5s net edge** (**$+0.138$ ticks/lot**, $+23\%$ over `obi-skew`), **lowest losing-session rate** (**22.5%**), tighter P99 inventory ($4.0$ vs $6.0$ lots), and **22% fewer total cancellations** ($284$ vs $363$).
 - **Cancel-vs-Queue-Priority Hump (Exp 2)**: Sweeping re-quote hysteresis $h \in \{0.00, 0.15, 0.25, 0.50, 1.00, 2.00\}$ ticks exposes a clean non-monotonic inverted-U peaking at **$h = 0.15$ ticks** (~30% of the 0.50-tick half-spread: Sharpe **$+9.50$**, P&L **$+\$0.0696 \pm \$0.0114$**, benign volume $+15.3\%$ to $40.8$ lots, cancels $-40\%$ to $245$), compared to **$+9.14$** at $h = 0$ (411 cancel/replaces destroying queue priority) and **$-1.26$** at $h = 2.0$ (toxic sweep share more than doubling to **34.3%** from stale-quote pick-off).
 - **Latency Cliff (Exp 3)**: Raising maker cancel/replace latency from $0$ ms to $250$ ms collapses Sharpe monotonically from **$+10.79$** to **$-8.83$**, crossing break-even sharply between **$5$ ms ($+8.98$)** and **$20$ ms ($-1.88$)** as the 5s volume-weighted markout deepens from **$-0.399$ ticks** ($0$ ms) and **$-0.447$ ticks** ($5$ ms) to **$-0.615$ ticks** ($20$ ms) and **$-0.772$ ticks** ($250$ ms), crossing the $-0.58$-tick gross spread break-even.
 - **Poisson Models Understate Tail Risk (Exp 4)**: Increasing Hawkes branching ratio $\rho$ from $0.0$ (Poisson, Fano $= 0.99$) to $0.8$ (strongly clustered, Fano $= 13.55$) at **constant stationary arrival rate** ($\bar{\lambda} = 1.60$/s/side) flips `as-textbook` from profitable ($+\$0.0326$, Sharpe **$+5.47$**) to deeply negative ($-\$0.0663$, Sharpe **$-8.22$**) and worsens its 5% CVaR by **+84%** ($-\$0.187 \to -\$0.344$). `obi-skew` sees its 5% CVaR worsen **+91%** ($-\$0.129 \to -\$0.247$) and P99 max $|I_t|$ rise to $7.0$ lots. `queue-aware-full` achieves the **highest mean P&L in every regime** ($\rho = 0.0, 0.3, 0.6, 0.8$), highest Sharpe under clustering ($+9.80$ at $\rho = 0.6$, **$+6.15$** at $\rho = 0.8$), and tightest 5% CVaR under stress ($-\$0.184$ at $\rho = 0.6$, **$-\$0.237$** at $\rho = 0.8$, **31% tighter** than `as-textbook`).
+- **Real Deribit `BTC-PERPETUAL` Hawkes Calibration & Replay (Exp 5)**: Fitting exact $O(N)$ bivariate exponential Hawkes MLE to a bounded 5-minute public Deribit `BTC-PERPETUAL` tape (4,693 raw prints $\to$ 2,509 nanosecond orders $\to$ 1,753 5ms reaction-scale waves over $299.7\text{s}$; live top-of-book spread $\$0.50 = 1$ tick) yields asymmetric self-exciting flow ($\mu_b = 2.322$, $\mu_s = 1.756$, $\alpha_s = 2.486$, $\alpha_c = 0.687$, $\beta = 10.475\,\text{s}^{-1}$, $\rho = 0.303$, self-share $78.3\%$). Hawkes beats the Poisson null by **$\Delta\text{LL} = +106.6$** ($\Delta\text{BIC} = -190.7$), cuts time-rescaling KS from $D = 0.0806$ ($p = 2.23 \times 10^{-10}$) to $D = 0.0359$ (both per-side compensators pass at $\alpha = 0.05$: buy $p = 0.0841$, sell $p = 0.0827$), and matches empirical lag-1 sign ACF (**$+0.118$ vs $+0.111$**) and 1s Fano (**$2.10$ vs $1.91$**). On the real calibrated parameters, asymmetric buy pressure blows up `naive-fixed` (Sharpe **$-2.85$**, 5% CVaR $-\$6.133$, P99 $|I| = 55.0$); moving from rate-matched Poisson to real BTC-PERP Hawkes cuts active-policy Sharpe by **11%–24%** and flips 5% CVaR negative, with `queue-aware-full` delivering the **highest 5s net edge** (**$+0.307$ ticks/lot**), **lowest losing-session rate** (**3.0%**), **tightest 5% CVaR** (**$-\$0.034$**), and smallest Poisson-to-Hawkes Sharpe drop (**$-11.4\%$**).
+- **Queue-Position & Quote-Age Toxicity Paradox (Exp 6)**: Conditioning **110,043 fills** ($n = 400$ CRN paths) on exact queue state and resting age proves when Moallemi–Yuan queue priority turns toxic. In **calm flow**, front-of-queue (`q_pre <= 1`) earns a large queue-value premium over the back (`q_pre >= 4`) on every policy (`naive-fixed` **$+0.355$ vs $+0.219$t**, `as-textbook` **$+0.336$ vs $+0.238$t**, `queue-aware-full` **$+0.288$ vs $+0.151$t**). Under **stressed flow** (adverse OBI or Hawkes burst), front-of-queue **flips sign and becomes far worse than the back**: `naive-fixed` plunges to **$-0.530$t** (vs $-0.127$t back) and `as-textbook` to **$-0.473$t** (vs $-0.135$t back), absorbing **37.2%** and **31.1%** of all fills. Defensive OBI/Hawkes pulls in `queue-aware-full` **cut Stressed Front-of-Queue fill share in half** to **17.3%**, reverse the Shallow-Level (`0–5` lots) Falling-Knife Trap from **$-0.285$t** (`naive-fixed`) and **$-0.105$t** (`as-textbook`) to **$+0.166$t**, and isolate the sub-250ms Instant-Fill Pick-Off Cliff (**41.4%–49.2% toxic sweeps** vs **9.1%–11.1%** once quotes survive past 0.25s).
 
 ---
 
@@ -48,7 +50,7 @@ For fills $k = 1, \dots, N$ with direction $s_k \in \{+1, -1\}$, quantity $q_k$,
 
 $$\Pi_{\text{total}} = C_T + I_T m_T = \underbrace{\sum_k s_k q_k (m_k - p_k)}_{\text{Gross Spread Capture}} + \underbrace{\sum_k s_k q_k (m_k^{(\tau)} - m_k)}_{\text{Adverse Selection }(\tau)} + \underbrace{\sum_k s_k q_k (m_T - m_k^{(\tau)})}_{\text{Inventory Drift MTM }(\tau)} + \underbrace{\sum_k (-f_k)}_{\text{Net Fees / Rebates}}.$$
 
-Using Shewchuk full-precision summation (`math.fsum`), this conservation identity is asserted to `< 1e-12` on **100% of simulated paths** (observed maximum error across all 11,600 paths: `4.12e-13`).
+Using Shewchuk full-precision summation (`math.fsum`), this conservation identity is asserted to `< 1e-12` on **100% of simulated paths** (observed maximum error across all 16,800 paths: `4.55e-13`).
 
 ---
 
@@ -157,13 +159,105 @@ Using Shewchuk full-precision summation (`math.fsum`), this conservation identit
 
 ---
 
-## 6. Reproducibility
+## 6. Experiment 5: Real Deribit `BTC-PERPETUAL` Hawkes Calibration & Policy Evaluation
 
-All results and figures are deterministically reproducible from `SeedSequence` master seed `20261218`:
+**Data Capture & Exact $O(N)$ MLE (`src/queue_mm/calibrate.py`, `data/deribit_btc_perp_calibration.json`)**:
+- Captured a bounded 5-minute public Deribit `BTC-PERPETUAL` trade tape + live L2 top-5 order book snapshots via public REST (`get_last_trades_by_instrument_and_time`, `get_order_book`).
+- Live L2 top-of-book at capture end: bid `45,504.5` (`$24,750`) / ask `45,505.0` (`$10`) — an exact **1-tick (`$0.50`) spread**, matching the engine's 1-tick LOB geometry.
+- Aggregating raw matching fills sharing exact nanosecond matching-engine timestamps (`starbase_timestamp`) and direction recovers **2,509 aggressive market orders** from **4,693 raw trade prints** over `299.7s`.
+- **Two-timescale microstructure finding**: 25.9% of raw nanosecond inter-arrivals are `< 1.0 ms` (colocated HFT race bursts and split child matches), pulling a single-exponential raw fit to $\beta = 1521.8\,\text{s}^{-1}$ (0.46 ms half-life, $\rho = 0.298$, self-share $95.4\%$, $\Delta\text{LL} = +2380.8$ vs Poisson). Because sub-millisecond excitation decays completely before a 5 ms cancel can reach the exchange, coalescing same-side matching bursts within the baseline $\delta = 5$ ms maker latency isolates **1,753 actionable order-flow waves** (`5.85 waves/s`, asymmetric buy pressure $\bar{\lambda}_b = 3.27$/s vs $\bar{\lambda}_s = 2.58$/s) with exact analytical-gradient BFGS MLE:
+
+### Real Deribit `BTC-PERPETUAL` Hawkes MLE & Goodness-of-Fit (5 ms Reaction-Scale Waves, $N = 1,753$, $T = 299.7$ s)
+| Diagnostic | Rate-Matched Poisson Null | Fitted Bivariate Hawkes MLE | Empirical Deribit `BTC-PERPETUAL` |
+| :--- | :---: | :---: | :---: |
+| Parameters | $\mu_b = 3.27$, $\mu_s = 2.58$, $\rho = 0.000$ | $\mu_b = 2.322$, $\mu_s = 1.756$, $\alpha_s = 2.486$, $\alpha_c = 0.687$, $\beta = 10.475\,\text{s}^{-1}$ ($\rho = 0.303$, self $78.3\%$) | $1,753$ waves ($5.85$/s) |
+| Log-Likelihood / $\Delta\text{BIC}$ | $+136.6$ (ref.) | **$+243.2$** ($\Delta\text{LL} = +106.6$, $\text{LRT} = 213.1$, **$\Delta\text{BIC} = -190.7$**) | — |
+| Time-Rescaling $\text{Exp}(1)$ KS (Total) | $D = 0.0806$ ($p = 2.23 \times 10^{-10}$) | **$D = 0.0359$** ($p = 0.0214$; **buy $p = 0.0841$, sell $p = 0.0827$**) | — |
+| Lag-1 Trade-Sign ACF | $-0.003$ | **$+0.111$** | **$+0.118$** |
+| 1s / 5s / 30s Fano Factor | $1.00$ / $1.01$ / $0.95$ | **$1.91$ / $2.03$ / $2.08$** | **$2.10$ / $3.38$ / $5.76$** |
+
+### Policy Comparison on Real Calibrated `BTC-PERPETUAL` Hawkes vs Rate-Matched Poisson ($n = 400$ CRN paths)
+| Policy | Hawkes Mean P&L ($\pm 95\%$ CI) | Hawkes Sharpe | Poisson Sharpe | $\Delta$ Sharpe (H vs P) | % Losing (H) | Net 5s Edge (t/lot) | Hawkes 5% CVaR | Poisson 5% CVaR | P99 $|I_t|$ | Toxic % | Total Cancels |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `naive-fixed` | $-\$0.3373 \pm 0.1842$ | $-2.85$ | $-4.62$ | — | 43.0% | $+0.089$ | $-\$6.133$ | $-\$4.764$ | 55.0 | 11.9% | 81 |
+| `as-textbook` | $+\$0.2517 \pm 0.0123$ | $+31.80$ | $+39.05$ | $-18.6\%$ | 3.5% | $+0.163$ | $-\$0.048$ | $+\$0.031$ | 5.0 | 10.4% | 159 |
+| `obi-skew` | $+\$0.2756 \pm 0.0132$ | $+32.39$ | $+40.75$ | $-20.5\%$ | 3.5% | $+0.270$ | $-\$0.057$ | $+\$0.038$ | 6.0 | 9.3% | 510 |
+| `hawkes-toxic` | $+\$0.2235 \pm 0.0112$ | $+30.98$ | $+40.75$ | $-24.0\%$ | 4.8% | $+0.267$ | $-\$0.071$ | $+\$0.038$ | 5.0 | **7.4%** | 593 |
+| **`queue-aware-full`** | **$+\$0.2514 \pm 0.0121$** | **$+32.22$** | **$+36.36$** | **$-11.4\%$** | **3.0%** | **$+0.307$** | **$-\$0.034$** | **$+\$0.003$** | **5.0** | **8.4%** | **438** |
+
+![Experiment 5: Real Deribit BTC-PERPETUAL Hawkes Calibration & Policy Evaluation](results/figures/fig5_real_btc_hawkes.png)
+
+**Key Takeaways**:
+- **Single-exponential fit & candid residual diagnosis**: The fitted bivariate Hawkes kernel cuts the overall KS statistic by more than half ($0.0806 \to 0.0359$), passes both per-side $\text{Exp}(1)$ time-rescaling tests at $\alpha = 0.05$ ($p = 0.0841 / 0.0827$), and matches both lag-1 sign ACF ($+0.111$ vs $+0.118$) and 1s count overdispersion ($1.91$ vs $2.10$). The continued rise of empirical Fano from $2.10$ (1s) to $5.76$ (30s) vs flat single-exponential plateau ($\approx 2.08$) candidly demonstrates slower multi-scale / power-law volatility memory beyond a single exponential decay.
+- **Asymmetric real flow destroys unskewed quoting**: Real 5-minute buy imbalance ($\bar{\lambda}_b = 3.27$/s vs $\bar{\lambda}_s = 2.58$/s) drives `naive-fixed` into runaway one-sided inventory (`P99 |I| = 55.0` lots, 5% CVaR $= -\$6.133$, Sharpe $-2.85$).
+- **Real Hawkes clustering systematically erodes Poisson Sharpe & tail safety**: Replacing the rate-matched Poisson counterfactual with real BTC-PERP Hawkes flow reduces active-policy Sharpe by **$-11.4\%$ to $-24.0\%$** and flips 5% session CVaR from positive ($+\$0.003$ to $+\$0.038$) to negative ($-\$0.034$ to $-\$0.071$). `queue-aware-full` absorbs the clustering shock with the **smallest Sharpe drop** ($-11.4\%$), **highest per-lot 5s net edge** (**$+0.307$ ticks/lot**, $+88\%$ over `as-textbook` and $+14\%$ over `obi-skew`), **lowest losing-session rate** (**3.0%**), **tightest 5% CVaR** ($-\$0.034$), and **14% fewer total cancels** than `obi-skew` ($438$ vs $510$).
+
+---
+
+## 7. Experiment 6: The Queue-Position & Quote-Age Toxicity Paradox
+
+**Setup**: Record exact per-fill queue-state diagnostics (`q_ahead_at_place`, `q_ahead_before_trade`, `q_behind_at_fill`, `quote_age_s`, public `in_hawkes_burst`, and `obi_before_trade`) alongside exact 1s, 5s, and 30s post-fill markouts across `naive-fixed` (`58,519` fills), `as-textbook` (`34,702` fills), and `queue-aware-full` (`16,822` fills; **110,043 total fills** across $n = 400$ exact-CRN paired baseline paths, max conservation error `4.0e-13`).
+
+### A. Initial Queue Position at Placement (`q_ahead_at_place`)
+| Policy | Bucket | Fills (% share) | MO(1s) | MO(5s) | MO(30s) | Net 5s Edge ($\pm 95\%$ CI) | Toxic Sweep % |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `naive-fixed` | Shallow (`0-5`) | 20,312 (34.7%) | $-0.753$ | $-0.803$ | $-0.789$ | $-0.285 \pm 0.032$ | 28.9% |
+| `naive-fixed` | Normal (`6-11`) | 24,452 (41.8%) | $-0.522$ | $-0.592$ | $-0.642$ | $-0.070 \pm 0.029$ | 14.2% |
+| `naive-fixed` | Deep (`12-15`) | 8,761 (15.0%) | $-0.469$ | $-0.525$ | $-0.556$ | $+0.007 \pm 0.048$ | 17.8% |
+| `naive-fixed` | Very Deep (`16+`) | 4,994 (8.5%) | $-0.545$ | $-0.692$ | $-0.729$ | $-0.163 \pm 0.064$ | 20.4% |
+| `as-textbook` | Shallow (`0-5`) | 10,917 (31.5%) | $-0.680$ | $-0.707$ | $-0.713$ | $-0.105 \pm 0.044$ | 24.5% |
+| `as-textbook` | Normal (`6-11`) | 15,078 (43.4%) | $-0.523$ | $-0.547$ | $-0.543$ | $+0.003 \pm 0.036$ | 14.5% |
+| `as-textbook` | Deep (`12-15`) | 5,881 (16.9%) | $-0.569$ | $-0.610$ | $-0.584$ | $-0.031 \pm 0.059$ | 17.9% |
+| `as-textbook` | Very Deep (`16+`) | 2,826 (8.1%) | $-0.648$ | $-0.728$ | $-0.774$ | $-0.139 \pm 0.085$ | 24.9% |
+| `queue-aware-full` | **Shallow (`0-5`)** | 3,461 (20.6%) | $-0.452$ | $-0.462$ | $-0.513$ | **$+0.166 \pm 0.073$** | **15.4%** |
+| `queue-aware-full` | **Normal (`6-11`)** | 6,459 (38.4%) | $-0.371$ | $-0.425$ | $-0.412$ | **$+0.166 \pm 0.054$** | **14.7%** |
+| `queue-aware-full` | Deep (`12-15`) | 4,737 (28.2%) | $-0.447$ | $-0.482$ | $-0.491$ | $+0.097 \pm 0.065$ | 19.5% |
+| `queue-aware-full` | Very Deep (`16+`) | 2,165 (12.9%) | $-0.525$ | $-0.530$ | $-0.474$ | $+0.039 \pm 0.099$ | 27.0% |
+
+### B. Resting Quote Age at Fill (`quote_age_s`)
+| Policy | Age Bucket | Fills (% share) | MO(1s) | MO(5s) | MO(30s) | Net 5s Edge ($\pm 95\%$ CI) | Toxic Sweep % |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `naive-fixed` | Fresh (`<0.25s`) | 16,056 (27.4%) | $-1.019$ | $-1.082$ | $-1.096$ | $-0.557 \pm 0.036$ | **49.2%** |
+| `naive-fixed` | Young (`0.25-1s`) | 20,858 (35.6%) | $-0.523$ | $-0.618$ | $-0.668$ | $-0.094 \pm 0.031$ | 9.2% |
+| `naive-fixed` | Seasoned (`1-3s`) | 17,659 (30.2%) | $-0.364$ | $-0.415$ | $-0.427$ | $+0.104 \pm 0.033$ | 9.7% |
+| `naive-fixed` | Stale (`3s+`) | 3,946 (6.7%) | $-0.302$ | $-0.315$ | $-0.294$ | $+0.207 \pm 0.073$ | 10.4% |
+| `as-textbook` | Fresh (`<0.25s`) | 8,069 (23.3%) | $-1.043$ | $-1.043$ | $-1.067$ | $-0.373 \pm 0.051$ | **46.3%** |
+| `as-textbook` | Young (`0.25-1s`) | 12,430 (35.8%) | $-0.535$ | $-0.588$ | $-0.595$ | $-0.042 \pm 0.040$ | 11.1% |
+| `as-textbook` | Seasoned (`1-3s`) | 11,584 (33.4%) | $-0.390$ | $-0.416$ | $-0.376$ | $+0.128 \pm 0.041$ | 10.5% |
+| `as-textbook` | Stale (`3s+`) | 2,619 (7.5%) | $-0.346$ | $-0.406$ | $-0.470$ | $+0.136 \pm 0.089$ | 10.8% |
+| `queue-aware-full` | Fresh (`<0.25s`) | 4,307 (25.6%) | $-0.751$ | $-0.765$ | $-0.655$ | $-0.104 \pm 0.067$ | 41.4% |
+| `queue-aware-full` | Young (`0.25-1s`) | 4,725 (28.1%) | $-0.390$ | $-0.416$ | $-0.488$ | $+0.158 \pm 0.064$ | 10.4% |
+| `queue-aware-full` | Seasoned (`1-3s`) | 6,105 (36.3%) | $-0.288$ | $-0.333$ | $-0.379$ | $+0.233 \pm 0.056$ | 9.2% |
+| `queue-aware-full` | **Stale (`3s+`)** | 1,685 (10.0%) | $-0.224$ | $-0.285$ | $-0.207$ | **$+0.277 \pm 0.107$** | **9.1%** |
+
+### C. The 2×2 Front-of-Queue Paradox: Calm vs Stressed Flow (Adverse OBI `< -0.25` or Public Hawkes Burst)
+| Queue × Regime | `naive-fixed` Share / MO5 / Net5 | `as-textbook` Share / MO5 / Net5 | `queue-aware-full` Share / MO5 / Net5 |
+| :--- | :---: | :---: | :---: |
+| **Front (`q_pre <= 1`) \| Calm** | 26.1% / $-0.165$ / **$+0.355$t** | 29.8% / $-0.198$ / **$+0.336$t** | **33.4%** / $-0.257$ / **$+0.288$t** |
+| **Front (`q_pre <= 1`) \| Stressed** | **37.2%** / **$-1.047$** / **$-0.530$t** | **31.1%** / **$-1.021$** / **$-0.473$t** | **17.3%** / **$-0.798$** / **$-0.199$t** |
+| **Back (`q_pre >= 4`) \| Calm** | 7.3% / $-0.309$ / $+0.219$t | 9.0% / $-0.307$ / $+0.238$t | 18.7% / $-0.413$ / $+0.151$t |
+| **Back (`q_pre >= 4`) \| Stressed** | 7.1% / $-0.679$ / $-0.127$t | 6.8% / $-0.872$ / $-0.135$t | 7.9% / $-0.686$ / $+0.043$t |
+
+![Experiment 6: The Queue-Position & Quote-Age Toxicity Paradox](results/figures/fig6_queue_toxicity_paradox.png)
+
+**Mechanism**:
+- **When Front-of-Queue Value Flips Sign**: Under calm flow, sitting at the front (`q_pre <= 1`) generates a classic Moallemi–Yuan queue-value premium of **$+0.10$ to $+0.14$ ticks/lot** over the back (`q_pre >= 4`) across every policy. Under stressed flow (fast-LP OBI thinning or active Hawkes bursts), front-of-queue priority **inverts into a toxic pick-off magnet**: `naive-fixed` plunges from $+0.355$t to **$-0.530$t** and `as-textbook` from $+0.336$t to **$-0.473$t**—far worse than back-of-queue fills ($-0.127$t / $-0.135$t)—because fast LPs cancel ahead of the maker (`front_bias > 0`), exposing front-of-queue orders first to multi-child informed sweeps.
+- **Two-Tail Initial Queue Paradox**: Blind policies lose money at *both* ends of initial placement depth—in **Shallow (`0–5`)** queues (**Falling-Knife Trap**: joining freshly thinned levels during active sweeps yields $-0.285$t on `naive-fixed` and $-0.105$t on `as-textbook`) AND in **Very Deep (`16+`)** queues (**Back-of-Queue Adverse Selection**: only massive sweeps chew through 16+ lots, dragging every policy down with 20.4%–27.0% toxic share). `queue-aware-full` cures the Shallow-Book Trap completely ($-0.285\text{t} \to +0.166\text{t}$) by refusing to step in when OBI/Hawkes signals stress.
+- **Instant-Fill Pick-Off vs Survivor-Selected Queue Priority**: Nearly half (**41.4%–49.2%**) of fills occurring within `0.25s` of placement are informed sweeps (`MO5 = -1.082t` on `naive-fixed`, `-1.043t` on `as-textbook`). Quotes that survive past `0.25s` see toxic sweep share plunge **5×** to `9.1%–11.1%`; on `queue-aware-full`, emergency OBI/Hawkes pulls abort stale orders whenever a jump arrives, leaving `3s+` survivors exclusively on benign prints (`MO30 = -0.207t` vs `-0.470t` on `as-textbook`, Net 5s Edge **$+0.277$t**).
+- **Defensive Pulls Halve Toxic Exposure**: `queue-aware-full` cuts the share of fills landing in the toxic `Front | Stressed` trap by **53% vs `naive-fixed`** ($37.2\% \to 17.3\%$) and **44% vs `as-textbook`** ($31.1\% \to 17.3\%$), while redirecting fills toward profitable calm queues (`52.1%` in `Front/Back | Calm` vs `33.4%` for `naive-fixed`).
+
+---
+
+## 8. Reproducibility
+
+All results and figures are deterministically reproducible from `SeedSequence` master seed `20261218` and the archived real Deribit `BTC-PERPETUAL` calibration snapshot `data/deribit_btc_perp_calibration.json`:
 
 ```bash
 python -m pytest
 ruff check src tests scripts
-python scripts/run_experiments.py --paths 400 --seed 20261218 --out results
+# Optional: re-capture live 5-min public Deribit BTC-PERPETUAL tape + L2 book and re-fit Hawkes MLE
+python scripts/calibrate_deribit_perp.py --window-s 300 --coalesce-ms 5.0 --out data/deribit_btc_perp_calibration.json
+# Reproduce all 6 Monte Carlo experiments (400 paths/config) and all 6 300 DPI figures
+python scripts/run_experiments.py --experiments all --paths 400 --seed 20261218 --out results
 python scripts/generate_figures.py --results-dir results --figures-dir results/figures
 ```
