@@ -1,6 +1,17 @@
 # queue-mm
 
-**FIFO Queue-Priority Market-Making Engine under Bivariate Hawkes Flow, Informed Toxic Sweeps, and Execution Latency**
+**In plain English:** On a modern stock or crypto exchange, resting buy and sell orders wait in a strict first-come, first-served line ("the queue"). A market maker earns the bid-ask spread by standing near the front of that line — but textbook market-making formulas ignore two brutal realities of real exchanges: (1) cancelling an order to tweak your price sends you straight to the **back of the line**, and (2) real trades arrive in contagious bursts rather than smoothly, often led by faster traders picking off stale quotes before you can react.
+
+`queue-mm` is a tick-by-tick order-book simulator calibrated to live Deribit Bitcoin perpetual trades. Six reproducible experiments show:
+- **Textbook models break on a 1-tick book:** Classic mid-price formulas lose money once FIFO queue priority and toxic bursts are modeled honestly.
+- **Cancel-vs-queue sweet spot:** A small patience threshold (`0.15` ticks) beats both constant re-quoting (losing queue priority) and waiting too long (getting run over).
+- **Millisecond latency cliff:** Going from `5 ms` to `20 ms` execution delay flips a profitable strategy to break-even/negative.
+- **Real trade bursts matter:** Real Bitcoin trade bursts cause far heavier inventory swings than smooth Poisson models predict.
+- **Queue-position paradox:** Standing first in line earns extra edge in calm markets, **but turns sharply negative during bursts** unless you pull quotes when order flow goes one-sided.
+
+---
+
+## Technical Overview
 
 `queue-mm` is a continuous-time, discrete-event limit-order-book (LOB) market-making research engine designed to study why textbook Avellaneda–Stoikov (2008) breaks down on real Price-Time Priority exchanges and to quantify the **cancel-vs-queue-priority dilemma**, **millisecond latency toxicity**, and **Hawkes clustering tail risk**.
 
