@@ -101,9 +101,14 @@ def _sigmoid(x: float) -> float:
     return z / (1.0 + z)
 
 
-def _unpack_unconstrained(z: np.ndarray) -> tuple[float, float, float, float, float, float, float]:
+def _unpack_unconstrained(
+    z: np.ndarray,
+    *,
+    z_lo: np.ndarray = _Z_LO,
+    z_hi: np.ndarray = _Z_HI,
+) -> tuple[float, float, float, float, float, float, float]:
     """Map unconstrained R^5 vector z = (u_b, u_s, u_beta, u_rho, u_phi) to stationary params."""
-    zc = np.clip(z, _Z_LO, _Z_HI)
+    zc = np.clip(z, z_lo, z_hi)
     u_b = float(zc[0])
     u_s = float(zc[1])
     u_beta = float(zc[2])
@@ -210,6 +215,8 @@ def hawkes_log_likelihood_and_grad(
         Optional per-side Type-I refractory dead time (in seconds) matching same-side wave
         coalescence. Default 0.0 (standard un-censored bivariate Hawkes process).
     """
+    if dead_time_s < 0.0 or not math.isfinite(dead_time_s):
+        raise ValueError(f"dead_time_s must be finite and >= 0, got {dead_time_s}")
     n = int(times.size)
     if n == 0:
         ll = -(mu_b + mu_s) * horizon
@@ -282,6 +289,8 @@ def hawkes_log_likelihood_and_grad(
             t_prev = t_k
 
         if s_k == BUY:
+            if use_dt and t_k < ready_b - 1e-12:
+                return -math.inf, np.zeros(5, dtype=np.float64)
             lam = mu_b + alpha_s * r_b + alpha_c * r_s
             if lam <= 1e-300:
                 return -1e300, np.zeros(5, dtype=np.float64)
@@ -293,8 +302,10 @@ def hawkes_log_likelihood_and_grad(
             g_beta -= (alpha_s * d_b + alpha_c * d_s) * inv_lam
             pend_b += 1.0
             if use_dt:
-                ready_b = t_k + dead_time_s
+                ready_b = max(ready_b, t_k + dead_time_s)
         else:
+            if use_dt and t_k < ready_s - 1e-12:
+                return -math.inf, np.zeros(5, dtype=np.float64)
             lam = mu_s + alpha_c * r_b + alpha_s * r_s
             if lam <= 1e-300:
                 return -1e300, np.zeros(5, dtype=np.float64)
@@ -306,7 +317,7 @@ def hawkes_log_likelihood_and_grad(
             g_beta -= (alpha_c * d_b + alpha_s * d_s) * inv_lam
             pend_s += 1.0
             if use_dt:
-                ready_s = t_k + dead_time_s
+                ready_s = max(ready_s, t_k + dead_time_s)
 
     if use_dt:
         r_b += pend_b
@@ -470,6 +481,7 @@ def _bfgs_minimize(
     h_inv = np.eye(dim, dtype=np.float64)
     converged = False
     n_iter = 0
+    stall_resets = 0
     for step_idx in range(1, max_iter + 1):
         n_iter = step_idx
         gp = _project_grad(z, g, z_lo, z_hi)
@@ -490,7 +502,7 @@ def _bfgs_minimize(
             p = -gp
             directional = float(np.dot(gp, p))
             if directional >= 0.0:
-                converged = True
+                converged = gnorm < gtol
                 g = gp
                 break
 
@@ -534,6 +546,7 @@ def _bfgs_minimize(
                     break
                 step *= 0.5
             if not accepted:
+                converged = gnorm < gtol
                 g = gp
                 break
 
@@ -549,12 +562,25 @@ def _bfgs_minimize(
             v = eye - rho_b * np.outer(s_vec, y_vec)
             h_inv = v @ h_inv @ v.T + rho_b * np.outer(s_vec, s_vec)
 
-        if f_drop < 1e-11 * (1.0 + abs(f)) and float(np.linalg.norm(s_vec)) < 1e-7:
-            converged = True
-            g = _project_grad(z, g, z_lo, z_hi)
-            break
+        if f_drop < 1e-14 * (1.0 + abs(f)) and float(np.linalg.norm(s_vec)) < 1e-10:
+            gp_next = _project_grad(z, g, z_lo, z_hi)
+            gnorm_next = float(np.linalg.norm(gp_next, ord=np.inf))
+            if gnorm_next < gtol:
+                converged = True
+                g = gp_next
+                break
+            if stall_resets < 2:
+                h_inv = np.eye(dim, dtype=np.float64)
+                stall_resets += 1
+            else:
+                converged = False
+                g = gp_next
+                break
 
-    return z, f, _project_grad(z, g, z_lo, z_hi), converged, n_iter
+    gp_final = _project_grad(z, g, z_lo, z_hi)
+    if float(np.linalg.norm(gp_final, ord=np.inf)) < gtol:
+        converged = True
+    return z, f, gp_final, converged, n_iter
 
 
 def fit_bivariate_hawkes_mle(
@@ -567,8 +593,10 @@ def fit_bivariate_hawkes_mle(
     max_iter: int = 200,
 ) -> HawkesFitResult:
     """Fit bivariate exponential Hawkes MLE via multi-start analytical-gradient BFGS."""
-    if horizon <= 0.0:
-        raise ValueError("horizon must be positive.")
+    if not math.isfinite(horizon) or horizon <= 0.0:
+        raise ValueError("horizon must be finite and positive.")
+    if not math.isfinite(dead_time_s) or dead_time_s < 0.0:
+        raise ValueError(f"dead_time_s must be finite and >= 0, got {dead_time_s}")
     if len(events) < 5:
         raise ValueError(f"Need at least 5 events to fit Hawkes MLE, got {len(events)}.")
 
@@ -582,16 +610,54 @@ def fit_bivariate_hawkes_mle(
     times = np.clip(times, 0.0, horizon)
     ordered_clipped = list(zip(times.tolist(), sides.tolist(), strict=True))
 
+    if dead_time_s > 0.0:
+        last_b = -math.inf
+        last_s = -math.inf
+        for t_ev, s_ev in ordered_clipped:
+            if s_ev == BUY:
+                if t_ev - last_b < dead_time_s - 1e-12:
+                    raise ValueError(
+                        f"Events violate per-side refractory dead_time_s={dead_time_s} on BUY "
+                        f"(dt={t_ev - last_b:.6g}); apply coalesce_same_side_events first."
+                    )
+                last_b = t_ev
+            else:
+                if t_ev - last_s < dead_time_s - 1e-12:
+                    raise ValueError(
+                        f"Events violate per-side refractory dead_time_s={dead_time_s} on SELL "
+                        f"(dt={t_ev - last_s:.6g}); apply coalesce_same_side_events first."
+                    )
+                last_s = t_ev
+
     n_events = int(times.size)
     n_buy = int(np.sum(sides == BUY))
     n_sell = n_events - n_buy
     act_b, act_s = active_observation_durations(ordered_clipped, horizon, dead_time_s=dead_time_s)
+    if act_b <= 0.0 or act_s <= 0.0:
+        raise ValueError(
+            f"Active non-refractory observation duration must be positive (got buy={act_b}, sell={act_s})."
+        )
     rate_b = max(n_buy / act_b, 1e-4)
     rate_s = max(n_sell / act_s, 1e-4)
     ll_pois = poisson_log_likelihood(n_buy, n_sell, horizon, active_buy_s=act_b, active_sell_s=act_s)
 
-    def _neg_ll_and_grad_z(z: np.ndarray) -> tuple[float, np.ndarray]:
-        mu_b, mu_s, alpha_s, alpha_c, beta, rho, phi = _unpack_unconstrained(z)
+    # Expand parameter box bounds dynamically if empirical rates or timescales exceed defaults
+    z_lo = _Z_LO.copy()
+    z_hi = _Z_HI.copy()
+    z_lo[0] = min(z_lo[0], math.log(rate_b) - 8.0)
+    z_lo[1] = min(z_lo[1], math.log(rate_s) - 8.0)
+    z_hi[0] = max(z_hi[0], math.log(rate_b) + 4.0)
+    z_hi[1] = max(z_hi[1], math.log(rate_s) + 4.0)
+    scale_rate = max(rate_b, rate_s, n_events / horizon)
+    z_lo[2] = min(z_lo[2], math.log(max(1e-6, 1.0 / horizon)) - 4.0)
+    z_hi[2] = max(z_hi[2], math.log(max(1.0, scale_rate)) + 8.0)
+
+    inv_n = 1.0 / float(n_events)
+
+    def _neg_mean_ll_and_grad_z(z: np.ndarray) -> tuple[float, np.ndarray]:
+        mu_b, mu_s, alpha_s, alpha_c, beta, rho, phi = _unpack_unconstrained(
+            z, z_lo=z_lo, z_hi=z_hi
+        )
         ll, g_theta = hawkes_log_likelihood_and_grad(
             times, sides, horizon, mu_b, mu_s, alpha_s, alpha_c, beta, dead_time_s=dead_time_s
         )
@@ -605,12 +671,12 @@ def fit_bivariate_hawkes_mle(
         du_rho = (g_as * phi + g_ac * (1.0 - phi)) * beta * rho * (1.0 - rho / _RHO_MAX)
         du_phi = (g_as - g_ac) * rho * beta * phi * (1.0 - phi)
 
-        grad_z = -np.array([du_b, du_s, du_beta, du_rho, du_phi], dtype=np.float64)
+        grad_z = -inv_n * np.array([du_b, du_s, du_beta, du_rho, du_phi], dtype=np.float64)
         # Zero derivative on coordinates strictly outside the smooth clipping box
-        outside = (z < _Z_LO) | (z > _Z_HI)
+        outside = (z < z_lo) | (z > z_hi)
         if np.any(outside):
             grad_z = np.where(outside, 0.0, grad_z)
-        return -ll, grad_z
+        return -ll * inv_n, grad_z
 
     best_ll = -math.inf
     best_z = np.zeros(5, dtype=np.float64)
@@ -630,9 +696,9 @@ def fit_bivariate_hawkes_mle(
             )
             z0 = _pack_unconstrained(p0)
             z_hat, f_hat, g_hat, conv, n_it = _bfgs_minimize(
-                _neg_ll_and_grad_z, z0, max_iter=max_iter
+                _neg_mean_ll_and_grad_z, z0, z_lo=z_lo, z_hi=z_hi, max_iter=max_iter, gtol=1e-7
             )
-            ll_hat = -f_hat
+            ll_hat = -f_hat * n_events
             if ll_hat > best_ll:
                 best_ll = ll_hat
                 best_z = z_hat
@@ -640,7 +706,9 @@ def fit_bivariate_hawkes_mle(
                 best_conv = conv
                 best_iter = n_it
 
-    mu_b, mu_s, alpha_s, alpha_c, beta, _rho, _phi = _unpack_unconstrained(best_z)
+    mu_b, mu_s, alpha_s, alpha_c, beta, _rho, _phi = _unpack_unconstrained(
+        best_z, z_lo=z_lo, z_hi=z_hi
+    )
     fitted = HawkesParams(
         mu_buy=mu_b,
         mu_sell=mu_s,
@@ -804,10 +872,14 @@ def ks_test_exp1(samples: np.ndarray) -> tuple[float, float]:
 
 def fano_factor(event_times: list[float] | np.ndarray, horizon: float, bin_width_s: float) -> float:
     """Count overdispersion Var(N_bin) / E[N_bin] across non-overlapping bins of width ``bin_width_s``."""
+    if not math.isfinite(horizon) or horizon <= 0.0:
+        raise ValueError(f"horizon must be finite and positive, got {horizon}")
+    if not math.isfinite(bin_width_s) or bin_width_s <= 0.0:
+        raise ValueError(f"bin_width_s must be finite and positive, got {bin_width_s}")
     n_bins = int(math.floor(horizon / bin_width_s))
     if n_bins < 2:
         return 1.0
-    bins = np.arange(0.0, (n_bins + 1) * bin_width_s, bin_width_s, dtype=np.float64)
+    bins = np.arange(n_bins + 1, dtype=np.float64) * bin_width_s
     counts, _ = np.histogram(event_times, bins=bins)
     mean_c = float(np.mean(counts))
     if mean_c <= 0.0:
@@ -844,17 +916,29 @@ def evaluate_goodness_of_fit(
         events, pois_params, dead_time_s=dead_time_s
     )
 
-    # When the tape is anchored at the first trade (t_0 == 0.0), the leading increment is a
-    # deterministic Palm-conditioning zero rather than an Exp(1) waiting time; drop it for KS/QQ.
-    if events and events[0][0] == 0.0:
-        tot_h = tot_h[1:]
-        tot_p = tot_p[1:]
-        if events[0][1] == BUY:
-            buy_h = buy_h[1:]
-            buy_p = buy_p[1:]
+    # When the tape is anchored at the first trade (t == 0.0), leading t==0 increments are
+    # deterministic Palm-conditioning zeros rather than Exp(1) waiting times; drop them for KS/QQ.
+    n_zero_tot = 0
+    n_zero_buy = 0
+    n_zero_sell = 0
+    for t_ev, s_ev in events:
+        if t_ev == 0.0:
+            n_zero_tot += 1
+            if s_ev == BUY:
+                n_zero_buy += 1
+            else:
+                n_zero_sell += 1
         else:
-            sell_h = sell_h[1:]
-            sell_p = sell_p[1:]
+            break
+    if n_zero_tot > 0:
+        tot_h = tot_h[n_zero_tot:]
+        tot_p = tot_p[n_zero_tot:]
+        if n_zero_buy > 0:
+            buy_h = buy_h[n_zero_buy:]
+            buy_p = buy_p[n_zero_buy:]
+        if n_zero_sell > 0:
+            sell_h = sell_h[n_zero_sell:]
+            sell_p = sell_p[n_zero_sell:]
 
     ks_h_tot = ks_test_exp1(tot_h)
     ks_h_buy = ks_test_exp1(buy_h)
@@ -874,8 +958,8 @@ def evaluate_goodness_of_fit(
     emp_acf = {str(lag): empirical_sign_autocorrelation(events, lag=lag) for lag in acf_lags}
     emp_fano = {str(bw): fano_factor(emp_times, horizon, bw) for bw in fano_bins_s}
 
-    # 3. Monte Carlo envelopes for Fitted Hawkes and Matched-Rate Poisson
-    #    (applying matching per-side dead-time coalescence when dead_time_s > 0)
+    # 3. Monte Carlo envelopes for Fitted Hawkes and Matched-Rate Poisson using exact Type-I
+    #    per-side dead-time simulation when dead_time_s > 0 (matching the MLE likelihood).
     rng_h = random.Random(seed)
     rng_p = random.Random(seed + 10_000)
     proc_h = BivariateHawkesProcess(fit.params)
@@ -887,11 +971,8 @@ def evaluate_goodness_of_fit(
     p_fano_samples: dict[float, list[float]] = {bw: [] for bw in fano_bins_s}
 
     for _ in range(mc_replications):
-        sim_h = proc_h.simulate(horizon, rng_h, burn_in=20.0)
-        sim_p = proc_p.simulate(horizon, rng_p, burn_in=0.0)
-        if dead_time_s > 0.0:
-            sim_h = coalesce_same_side_events(sim_h, dead_time_s)
-            sim_p = coalesce_same_side_events(sim_p, dead_time_s)
+        sim_h = proc_h.simulate(horizon, rng_h, burn_in=20.0, dead_time_s=dead_time_s)
+        sim_p = proc_p.simulate(horizon, rng_p, burn_in=0.0, dead_time_s=dead_time_s)
         th = [t for t, _ in sim_h]
         tp = [t for t, _ in sim_p]
         for lag in acf_lags:
@@ -912,27 +993,33 @@ def evaluate_goodness_of_fit(
             "p95": float(np.percentile(arr, 95)),
         }
 
+    def _safe_mean(arr: np.ndarray) -> float:
+        return float(np.mean(arr)) if arr.size > 0 else 0.0
+
+    def _safe_std(arr: np.ndarray) -> float:
+        return float(np.std(arr, ddof=1)) if arr.size > 1 else 0.0
+
     return {
         "time_rescaling": {
             "hawkes": {
                 "total": {
                     "ks_stat": ks_h_tot[0],
                     "p_value": ks_h_tot[1],
-                    "mean": float(np.mean(tot_h)),
-                    "std": float(np.std(tot_h, ddof=1)),
+                    "mean": _safe_mean(tot_h),
+                    "std": _safe_std(tot_h),
                 },
-                "buy": {"ks_stat": ks_h_buy[0], "p_value": ks_h_buy[1], "mean": float(np.mean(buy_h))},
-                "sell": {"ks_stat": ks_h_sell[0], "p_value": ks_h_sell[1], "mean": float(np.mean(sell_h))},
+                "buy": {"ks_stat": ks_h_buy[0], "p_value": ks_h_buy[1], "mean": _safe_mean(buy_h)},
+                "sell": {"ks_stat": ks_h_sell[0], "p_value": ks_h_sell[1], "mean": _safe_mean(sell_h)},
             },
             "poisson": {
                 "total": {
                     "ks_stat": ks_p_tot[0],
                     "p_value": ks_p_tot[1],
-                    "mean": float(np.mean(tot_p)),
-                    "std": float(np.std(tot_p, ddof=1)),
+                    "mean": _safe_mean(tot_p),
+                    "std": _safe_std(tot_p),
                 },
-                "buy": {"ks_stat": ks_p_buy[0], "p_value": ks_p_buy[1], "mean": float(np.mean(buy_p))},
-                "sell": {"ks_stat": ks_p_sell[0], "p_value": ks_p_sell[1], "mean": float(np.mean(sell_p))},
+                "buy": {"ks_stat": ks_p_buy[0], "p_value": ks_p_buy[1], "mean": _safe_mean(buy_p)},
+                "sell": {"ks_stat": ks_p_sell[0], "p_value": ks_p_sell[1], "mean": _safe_mean(sell_p)},
             },
             "qq_exp1": {
                 "probs": q_grid.tolist(),
@@ -1058,34 +1145,39 @@ def aggregate_deribit_trades(
         ),
     )
 
-    # Group fills belonging to the exact same matching-engine aggressive order
-    grouped: list[tuple[int, int, float, float, int]] = []
+    # Group fills sharing exact (ts_ns, side), even if opposite-side fills interleave at the same ts_ns
+    grouped_map: dict[tuple[int, int], list[float | int]] = {}
     for tr in ordered:
         ts_ns = int(tr.get("starbase_timestamp") or int(tr["timestamp"]) * 1_000_000)
         side = BUY if tr["direction"] == "buy" else SELL
         amt = float(tr["amount"])
         price = float(tr["price"])
-        if grouped and grouped[-1][0] == ts_ns and grouped[-1][1] == side:
-            prev_ts, prev_side, prev_amt, prev_vwap_num, prev_cnt = grouped[-1]
-            grouped[-1] = (prev_ts, prev_side, prev_amt + amt, prev_vwap_num + price * amt, prev_cnt + 1)
+        key = (ts_ns, side)
+        if key in grouped_map:
+            entry = grouped_map[key]
+            entry[0] = float(entry[0]) + amt
+            entry[1] = float(entry[1]) + price * amt
+            entry[2] = int(entry[2]) + 1
         else:
-            grouped.append((ts_ns, side, amt, price * amt, 1))
+            grouped_map[key] = [amt, price * amt, 1]
+
+    grouped: list[tuple[int, int, float, float, int]] = [
+        (ts_ns, side, float(v[0]), float(v[1]), int(v[2]))
+        for (ts_ns, side), v in grouped_map.items()
+    ]
 
     t0_ns = grouped[0][0]
     t_end_ns = grouped[-1][0]
     horizon_s = max(1e-3, (t_end_ns - t0_ns) * 1e-9)
 
+    # Preserve exact timestamps (including true simultaneous opposite-side ties, which our
+    # strictly predictable t_j < t_k Hawkes likelihood handles exactly and tie-invariantly).
     events: list[tuple[float, int]] = []
     sizes_usd: list[float] = []
-    last_t = -1.0
     for ts_ns, side, amt, _vwap_num, _cnt in grouped:
         t_rel = (ts_ns - t0_ns) * 1e-9
-        # Preserve strict chronological monotonicity if opposite sides share the exact ns
-        if t_rel <= last_t:
-            t_rel = last_t + 1e-9
         events.append((t_rel, side))
         sizes_usd.append(amt)
-        last_t = t_rel
 
     horizon_s = max(horizon_s, events[-1][0] + 1e-6)
     prices = [float(t["price"]) for t in ordered]
@@ -1119,17 +1211,24 @@ def capture_deribit_btc_perp_window(
     book_depth: int = 5,
     timeout: float = 15.0,
 ) -> dict[str, Any]:
-    """Capture a bounded real public Deribit trade tape + L2 top-5 book snapshot."""
+    """Capture a bounded historical Deribit trade tape plus live post-window L2 book snapshots.
+
+    Note: Because historical trades are pulled backwards over ``[now - window_s, now]`` via
+    public REST, ``order_book_start`` and ``order_book_end`` bracket the live fetch call
+    (i.e. post-window top-N L2 snapshots) rather than the start of the historical trade window.
+    """
     book_start = fetch_deribit_order_book(instrument=instrument, depth=book_depth, timeout=timeout)
     end_ms = int(time_mod.time() * 1000)
 
     cur_window_s = float(window_s)
     raw_trades: list[dict[str, Any]] = []
+    truncated = False
     while True:
         start_ms = end_ms - int(cur_window_s * 1000)
         collected: list[dict[str, Any]] = []
         cursor_ms = start_ms
         seen_seqs: set[int] = set()
+        truncated = False
 
         for _ in range(40):
             res = _deribit_get(
@@ -1153,14 +1252,26 @@ def capture_deribit_btc_perp_window(
                     seen_seqs.add(seq)
                     collected.append(tr)
                     added += 1
-            if not res.get("has_more", False) or added == 0:
+            has_more = bool(res.get("has_more", False))
+            if not has_more:
                 break
             next_cursor = int(batch[-1]["timestamp"])
             if next_cursor < cursor_ms:
+                truncated = True
                 break
-            cursor_ms = next_cursor
+            if added == 0:
+                # Over 1000 trades fell in one millisecond; advance cursor by +1 ms and flag truncation
+                truncated = True
+                if next_cursor + 1 > end_ms:
+                    break
+                cursor_ms = next_cursor + 1
+            else:
+                cursor_ms = next_cursor
             if len(collected) >= 25_000:
+                truncated = True
                 break
+        else:
+            truncated = True
 
         raw_trades = collected
         if raw_trades:
@@ -1173,11 +1284,13 @@ def capture_deribit_btc_perp_window(
 
     book_end = fetch_deribit_order_book(instrument=instrument, depth=book_depth, timeout=timeout)
     events, sizes_usd, horizon_s, tape_meta = aggregate_deribit_trades(raw_trades)
+    tape_meta["pagination_truncated"] = truncated
 
     return {
         "instrument": instrument,
         "requested_window_s": window_s,
         "effective_window_s": cur_window_s,
+        "pagination_truncated": truncated,
         "tape_summary": tape_meta,
         "order_book_start": book_start,
         "order_book_end": book_end,

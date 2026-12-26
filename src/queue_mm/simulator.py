@@ -6,7 +6,7 @@ Event types processed in exact chronological order via a min-heap:
    and concurrent fast-LP stale-quote cancellations.
 3. Background LP book-maintenance events (random benign limit arrivals/cancellations and
    book replenishment around fair value).
-4. In-flight maker cancel/replace messages arriving after round-trip latency ``latency_ms``.
+4. In-flight maker cancel/replace messages arriving after one-way order-entry latency ``latency_ms``.
 5. Periodic maker quote-review heartbeats so decaying Hawkes states re-open pulled quotes.
 """
 
@@ -15,11 +15,12 @@ from __future__ import annotations
 import heapq
 import math
 import random
+from collections import deque
 from dataclasses import dataclass
 
 from queue_mm.accounting import PathAttribution, compute_path_attribution
 from queue_mm.hawkes import BUY, SELL, BivariateHawkesProcess, HawkesParams, OnlineHawkesTracker
-from queue_mm.lob import ASK, BID, FillEvent, IntegerTickLOB
+from queue_mm.lob import ASK, BID, FillEvent, IntegerTickLOB, RestingOrderView
 from queue_mm.policies import MarketObservation, QuotePolicy
 
 # Event type codes (processed in timestamp order; tie-break by seq)
@@ -74,6 +75,10 @@ class SimConfig:
 
     # Optional explicit calibrated Hawkes parameters (overrides symmetric from_target_rate)
     custom_hawkes_params: HawkesParams | None = None
+    # Optional explicit parameters for the maker's public OnlineHawkesTracker (when None, uses
+    # hawkes_params()). Setting this in counterfactuals (e.g. Poisson replay of a calibrated
+    # policy) keeps the deployed detector active instead of leaking DGP alpha=0 as an oracle.
+    tracker_hawkes_params: HawkesParams | None = None
 
     def hawkes_params(self) -> HawkesParams:
         if self.custom_hawkes_params is not None:
@@ -84,6 +89,11 @@ class SimConfig:
             beta=self.hawkes_beta,
             self_share=self.hawkes_self_share,
         )
+
+    def resolved_tracker_params(self) -> HawkesParams:
+        if self.tracker_hawkes_params is not None:
+            return self.tracker_hawkes_params
+        return self.hawkes_params()
 
 
 def _sample_benign_size(mean: float, rng: random.Random) -> int:
@@ -103,15 +113,16 @@ def run_simulation(
 ) -> PathAttribution:
     """Run one complete continuous-time FIFO LOB session and return exact P&L attribution."""
     # Dedicated deterministic sub-streams preserve exact Common Random Numbers (CRN)
-    # across policies, latencies, AND order-flow regimes (e.g., Hawkes vs Poisson or rho sweeps):
+    # across policies and latencies (and across regimes for jumps/LP):
     # background Hawkes flow, informed jumps/sweeps, LP book updates, fair-value diffusion,
-    # and book maintenance each draw from isolated streams so changing Hawkes parameters never
-    # desynchronizes jump/LP shocks.
+    # background LP replenishment, and maker-conditional cancel-split draws each use
+    # isolated streams so a maker's quote presence never perturbs background replenishment.
     rng_exog = random.Random(seed)
     rng_jumps = random.Random((seed ^ 0xD1B54A32D192ED03) & 0xFFFFFFFFFFFFFFFF)
     rng_lp = random.Random((seed ^ 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF)
     rng_diff = random.Random((seed ^ 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF)
     rng_book = random.Random((seed ^ 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF)
+    rng_cancel_split = random.Random((seed ^ 0x517CC1B727220A95) & 0xFFFFFFFFFFFFFFFF)
     T = config.horizon_s
     latency_s = max(0.0, config.latency_ms) * 1e-3
 
@@ -198,10 +209,11 @@ def run_simulation(
         maker_fee=config.maker_fee,
         taker_fee=config.taker_fee,
     )
-    tracker = OnlineHawkesTracker(h_params)
+    tracker_params = config.resolved_tracker_params()
+    tracker = OnlineHawkesTracker(tracker_params)
     hawkes_baseline = (
-        0.5 * h_params.stationary_total_intensity
-        if config.custom_hawkes_params is not None
+        0.5 * tracker_params.stationary_total_intensity
+        if (config.tracker_hawkes_params is not None or config.custom_hawkes_params is not None)
         else config.target_rate_per_side
     )
 
@@ -221,11 +233,53 @@ def run_simulation(
     mid_times: list[float] = [0.0]
     mid_prices: list[float] = [lob.mid_price]
 
-    # Pending in-flight maker targets per side (to prevent redundant spam while in flight)
-    pending_bid_seq = -1
-    pending_ask_seq = -1
-    pending_bid_target: tuple[int | None, int] | None = None
-    pending_ask_target: tuple[int | None, int] | None = None
+    # OMS in-flight order-ID pipeline per side (FIX OrigClOrdID -> ClOrdID semantics):
+    # Maintains the exact FIFO queue of in-flight messages on the wire and simulates the
+    # exchange's strict_order_id acceptance rule from current live LOB state so:
+    # - Stale cancel/replace chains targeting a filled order drop immediately (no resurrection).
+    # - Independent NewOrderSingle messages sent after a cancel remain tracked (no zombie orders).
+    # - Partial fills immediately sync effective resting qty when no message is in flight.
+    # - Hysteresis anchors on the committed wire target rather than ping-ponging to a doomed tick.
+    next_cl_ord_id = 1
+    bid_inflight: deque[tuple[int, int | None, int | None, tuple[int | None, int], float]] = deque()
+    ask_inflight: deque[tuple[int, int | None, int | None, tuple[int | None, int], float]] = deque()
+    eff_bid_id: int | None = None
+    eff_bid_target: tuple[int | None, int] = (None, 0)
+    eff_bid_sent_time = 0.0
+    bid_live_in_flight = 0
+
+    eff_ask_id: int | None = None
+    eff_ask_target: tuple[int | None, int] = (None, 0)
+    eff_ask_sent_time = 0.0
+    ask_live_in_flight = 0
+
+    def _sync_oms_side(side: int) -> None:
+        nonlocal eff_bid_id, eff_bid_target, eff_bid_sent_time, bid_live_in_flight
+        nonlocal eff_ask_id, eff_ask_target, eff_ask_sent_time, ask_live_in_flight
+        live = lob.maker_bid if side == BID else lob.maker_ask
+        q = bid_inflight if side == BID else ask_inflight
+        cur_id = live.order_id if live is not None else None
+        cur_target: tuple[int | None, int] = (
+            (live.price, live.qty) if live is not None else (None, 0)
+        )
+        cur_sent = live.placed_time if live is not None else 0.0
+        live_cnt = 0
+        for _mseq, orig_id, new_id, target, sent_t in q:
+            if orig_id == cur_id:
+                cur_id = new_id
+                cur_target = target
+                cur_sent = sent_t
+                live_cnt += 1
+        if side == BID:
+            eff_bid_id = cur_id
+            eff_bid_target = cur_target
+            eff_bid_sent_time = cur_sent
+            bid_live_in_flight = live_cnt
+        else:
+            eff_ask_id = cur_id
+            eff_ask_target = cur_target
+            eff_ask_sent_time = cur_sent
+            ask_live_in_flight = live_cnt
 
     def record_mid(t_now: float) -> None:
         m = lob.mid_price
@@ -256,15 +310,55 @@ def run_simulation(
         if not new_fills:
             return
         advance_inventory_integral(t_now)
+        touched_bid = False
+        touched_ask = False
         for f in new_fills:
             fills.append(f)
             inventory += f.side * f.qty
             abs_inv = abs(inventory)
             if abs_inv > max_abs_inventory:
                 max_abs_inventory = abs_inv
+            if f.is_maker:
+                if f.side == BID:
+                    touched_bid = True
+                else:
+                    touched_ask = True
+        if touched_bid:
+            _sync_oms_side(BID)
+        if touched_ask:
+            _sync_oms_side(ASK)
+
+    def _effective_resting_view(side: int) -> RestingOrderView | None:
+        if side == BID:
+            if bid_live_in_flight == 0:
+                return lob.maker_view(BID)
+            p_eff, q_eff = eff_bid_target
+            if p_eff is None or q_eff <= 0:
+                return None
+            return RestingOrderView(
+                side=BID,
+                price=p_eff,
+                qty=q_eff,
+                q_ahead=lob.bg_bids.get(p_eff, 0),
+                q_behind=0,
+                placed_time=eff_bid_sent_time,
+            )
+        if ask_live_in_flight == 0:
+            return lob.maker_view(ASK)
+        p_eff, q_eff = eff_ask_target
+        if p_eff is None or q_eff <= 0:
+            return None
+        return RestingOrderView(
+            side=ASK,
+            price=p_eff,
+            qty=q_eff,
+            q_ahead=lob.bg_asks.get(p_eff, 0),
+            q_behind=0,
+            placed_time=eff_ask_sent_time,
+        )
 
     def evaluate_maker(t_now: float) -> None:
-        nonlocal seq, pending_bid_seq, pending_ask_seq, pending_bid_target, pending_ask_target
+        nonlocal seq, next_cl_ord_id
         lam_b, lam_s = tracker.decay_to(t_now)
         obi, micro = lob.obi_and_microprice()
         qb, qa = lob.top_depths()
@@ -280,8 +374,8 @@ def run_simulation(
             microprice_ticks=micro,
             obi=obi,
             inventory=inventory,
-            resting_bid=lob.maker_view(BID),
-            resting_ask=lob.maker_view(ASK),
+            resting_bid=_effective_resting_view(BID),
+            resting_ask=_effective_resting_view(ASK),
             hawkes_buy=lam_b,
             hawkes_sell=lam_s,
             hawkes_baseline=hawkes_baseline,
@@ -289,55 +383,108 @@ def run_simulation(
         dec = policy.decide(obs)
 
         # Bid side dispatch
-        desired_bid = (dec.bid_price, dec.bid_qty)
-        cur_bid = (lob.maker_bid.price, lob.maker_bid.qty) if lob.maker_bid else (None, 0)
-        eff_bid = pending_bid_target if pending_bid_target is not None else cur_bid
-        if desired_bid != eff_bid or dec.force_replace_bid:
+        desired_bid: tuple[int | None, int] = (
+            (dec.bid_price, dec.bid_qty)
+            if (dec.bid_price is not None and dec.bid_qty > 0)
+            else (None, 0)
+        )
+        if desired_bid != eff_bid_target or (dec.force_replace_bid and desired_bid[0] is not None):
+            orig_id = eff_bid_id
+            new_id: int | None
+            if desired_bid[0] is None:
+                new_id = None
+            else:
+                new_id = next_cl_ord_id
+                next_cl_ord_id += 1
+
             if latency_s <= 0.0:
                 new_f = lob.place_or_replace_maker(
-                    BID, dec.bid_price, dec.bid_qty, t_now, force_replace=dec.force_replace_bid
+                    BID,
+                    desired_bid[0],
+                    desired_bid[1],
+                    t_now,
+                    force_replace=dec.force_replace_bid,
+                    strict_order_id=True,
+                    expected_order_id=orig_id,
+                    order_id_override=new_id,
                 )
+                _sync_oms_side(BID)
                 apply_fills(new_f, t_now)
                 record_mid(t_now)
             else:
                 arrive_t = t_now + latency_s
                 if arrive_t < T:
-                    pending_bid_seq = seq
-                    pending_bid_target = desired_bid
+                    msg_seq = seq
+                    bid_inflight.append((msg_seq, orig_id, new_id, desired_bid, t_now))
+                    _sync_oms_side(BID)
                     heapq.heappush(
                         heap,
                         (
                             arrive_t,
-                            seq,
+                            msg_seq,
                             _EVT_MAKER_ACTION,
-                            (BID, dec.bid_price, dec.bid_qty, dec.force_replace_bid, seq),
+                            (
+                                BID,
+                                desired_bid[0],
+                                desired_bid[1],
+                                dec.force_replace_bid,
+                                orig_id,
+                                new_id,
+                                msg_seq,
+                            ),
                         ),
                     )
                     seq += 1
 
         # Ask side dispatch
-        desired_ask = (dec.ask_price, dec.ask_qty)
-        cur_ask = (lob.maker_ask.price, lob.maker_ask.qty) if lob.maker_ask else (None, 0)
-        eff_ask = pending_ask_target if pending_ask_target is not None else cur_ask
-        if desired_ask != eff_ask or dec.force_replace_ask:
+        desired_ask: tuple[int | None, int] = (
+            (dec.ask_price, dec.ask_qty)
+            if (dec.ask_price is not None and dec.ask_qty > 0)
+            else (None, 0)
+        )
+        if desired_ask != eff_ask_target or (dec.force_replace_ask and desired_ask[0] is not None):
+            orig_id = eff_ask_id
+            if desired_ask[0] is None:
+                new_id = None
+            else:
+                new_id = next_cl_ord_id
+                next_cl_ord_id += 1
+
             if latency_s <= 0.0:
                 new_f = lob.place_or_replace_maker(
-                    ASK, dec.ask_price, dec.ask_qty, t_now, force_replace=dec.force_replace_ask
+                    ASK,
+                    desired_ask[0],
+                    desired_ask[1],
+                    t_now,
+                    force_replace=dec.force_replace_ask,
+                    strict_order_id=True,
+                    expected_order_id=orig_id,
+                    order_id_override=new_id,
                 )
+                _sync_oms_side(ASK)
                 apply_fills(new_f, t_now)
                 record_mid(t_now)
             else:
                 arrive_t = t_now + latency_s
                 if arrive_t < T:
-                    pending_ask_seq = seq
-                    pending_ask_target = desired_ask
+                    msg_seq = seq
+                    ask_inflight.append((msg_seq, orig_id, new_id, desired_ask, t_now))
+                    _sync_oms_side(ASK)
                     heapq.heappush(
                         heap,
                         (
                             arrive_t,
-                            seq,
+                            msg_seq,
                             _EVT_MAKER_ACTION,
-                            (ASK, dec.ask_price, dec.ask_qty, dec.force_replace_ask, seq),
+                            (
+                                ASK,
+                                desired_ask[0],
+                                desired_ask[1],
+                                dec.force_replace_ask,
+                                orig_id,
+                                new_id,
+                                msg_seq,
+                            ),
                         ),
                     )
                     seq += 1
@@ -357,12 +504,21 @@ def run_simulation(
             advance_fair_diffusion(t_now)
 
         if etype == _EVT_MAKER_ACTION:
-            side, price, qty, force_rep, msg_seq = payload  # type: ignore[misc]
-            if side == BID and msg_seq == pending_bid_seq:
-                pending_bid_target = None
-            elif side == ASK and msg_seq == pending_ask_seq:
-                pending_ask_target = None
-            new_f = lob.place_or_replace_maker(side, price, qty, t_now, force_replace=force_rep)
+            side, price, qty, force_rep, orig_id, new_id, msg_seq = payload  # type: ignore[misc]
+            new_f = lob.place_or_replace_maker(
+                side,
+                price,
+                qty,
+                t_now,
+                force_replace=force_rep,
+                strict_order_id=True,
+                expected_order_id=orig_id,
+                order_id_override=new_id,
+            )
+            q_side = bid_inflight if side == BID else ask_inflight
+            if q_side and q_side[0][0] == msg_seq:
+                q_side.popleft()
+            _sync_oms_side(side)
             apply_fills(new_f, t_now)
             record_mid(t_now)
 
@@ -396,16 +552,21 @@ def run_simulation(
             # top-of-book liquidity on the attacked side (keeping >= 2 bg lots so the touch
             # price & mid do NOT jump before the sweep hits, while OBI flips sharply!).
             attacked_side = ASK if direction == BUY else BID
-            attacked_price = lob.best_ask if attacked_side == ASK else lob.best_bid
             bg_book = lob.bg_asks if attacked_side == ASK else lob.bg_bids
-            bg_top = bg_book.get(attacked_price, 0)
             did_public_pull = False
-            if bg_top > 3:
-                pull_q = max(1, int(round((bg_top - 2) * 0.72)))
-                cancelled = lob.cancel_background_limit(
-                    attacked_side, attacked_price, pull_q, rng_book, front_bias=0.45
-                )
-                did_public_pull = cancelled > 0
+            if bg_book:
+                attacked_price = min(bg_book) if attacked_side == ASK else max(bg_book)
+                bg_top = bg_book.get(attacked_price, 0)
+                if bg_top > 3:
+                    pull_q = max(1, int(round((bg_top - 2) * 0.72)))
+                    cancelled = lob.cancel_background_limit(
+                        attacked_side,
+                        attacked_price,
+                        pull_q,
+                        rng_cancel_split,
+                        front_bias=0.45,
+                    )
+                    did_public_pull = cancelled > 0
 
             # Strictly causal: wake up the maker ONLY if a public LOB cancellation occurred.
             if did_public_pull:
@@ -435,6 +596,7 @@ def run_simulation(
                 rng_book,
                 stale_pull_frac=0.45 if child_idx == 0 else 0.70,
                 front_bias=0.40,
+                cancel_rng=rng_cancel_split,
             )
             record_mid(t_now)
             evaluate_maker(t_now)
@@ -446,13 +608,27 @@ def run_simulation(
             if lp_is_add:
                 lob.add_background_limit(side, best_p, lp_qty)
             else:
-                lob.cancel_background_limit(side, best_p, lp_qty, rng_book, front_bias=0.0)
-            lob.replenish_around_fair(fair_ticks, rng_book, stale_pull_frac=0.35, front_bias=0.10)
+                lob.cancel_background_limit(
+                    side, best_p, lp_qty, rng_cancel_split, front_bias=0.0
+                )
+            lob.replenish_around_fair(
+                fair_ticks,
+                rng_book,
+                stale_pull_frac=0.35,
+                front_bias=0.10,
+                cancel_rng=rng_cancel_split,
+            )
             record_mid(t_now)
             evaluate_maker(t_now)
 
         elif etype == _EVT_HEARTBEAT:
-            lob.replenish_around_fair(fair_ticks, rng_book, stale_pull_frac=0.30, front_bias=0.0)
+            lob.replenish_around_fair(
+                fair_ticks,
+                rng_book,
+                stale_pull_frac=0.30,
+                front_bias=0.0,
+                cancel_rng=rng_cancel_split,
+            )
             record_mid(t_now)
             evaluate_maker(t_now)
 

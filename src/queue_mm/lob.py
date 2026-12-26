@@ -33,8 +33,10 @@ def _sample_cancel_ahead(
     """
     if cancel_qty <= 0 or q_ahead <= 0:
         return 0
+    cancel_qty = min(cancel_qty, q_ahead + max(0, q_behind))
     if q_behind <= 0:
         return min(cancel_qty, q_ahead)
+    front_bias = min(1.0, max(0.0, front_bias))
     rem_ahead = q_ahead
     rem_behind = q_behind
     c_ahead = 0
@@ -140,6 +142,12 @@ class IntegerTickLOB:
         self.base_depth = int(base_depth)
         self.maker_fee = float(maker_fee)
         self.taker_fee = float(taker_fee)
+        if not math.isfinite(self.tick_size) or self.tick_size <= 0.0:
+            raise ValueError(f"tick_size must be finite and positive, got {tick_size}")
+        if self.num_levels < 1:
+            raise ValueError(f"num_levels must be >= 1, got {num_levels}")
+        if self.base_depth < 1:
+            raise ValueError(f"base_depth must be >= 1, got {base_depth}")
 
         self.bg_bids: dict[int, int] = {}
         self.bg_asks: dict[int, int] = {}
@@ -278,22 +286,53 @@ class IntegerTickLOB:
         *,
         force_replace: bool = False,
         post_only: bool = True,
+        expected_order_id: int | None = None,
+        strict_order_id: bool = False,
+        order_id_override: int | None = None,
     ) -> list[FillEvent]:
         """Place, keep, cancel, or cancel/replace the maker's quote on ``side``.
 
+        - When ``strict_order_id=True``, enforces exchange order-ID matching: a NEW order
+          (``expected_order_id is None``) executes only when no order is resting, and a
+          REPLACE/CANCEL (``expected_order_id is not None``) executes only when the live
+          resting order still has that exact ``order_id`` (otherwise rejects silently as
+          "Too Late to Cancel / Order Already Filled").
         - If ``price is None`` or ``qty <= 0``, cancels the existing quote on ``side``.
-        - If an existing quote is already at ``(price, qty)`` and ``not force_replace``,
-          keeps the quote untouched and preserves its exact ``q_ahead`` / ``q_behind``.
+        - If an existing quote is already at the requested ``(price, qty)`` (checked BEFORE
+          display-price sliding) and ``not force_replace``, keeps the quote untouched and
+          preserves its exact ``q_ahead`` / ``q_behind``.
         - Otherwise cancels the old order and inserts the new order at the **back** of the
           queue at ``price`` (``q_ahead = bg_qty(price), q_behind = 0``).
-        - If ``post_only=True`` and ``price`` would cross the opposite best quote, clamps
-          ``price`` to remain strictly passive (1 tick inside the opposite best).
-        - If ``post_only=False`` and ``price`` crosses, executes immediately as a taker.
+        - If ``post_only=True`` and ``price`` would cross the opposite best quote, slides
+          ``price`` to remain strictly passive (1 tick inside the opposite best) and resets
+          queue priority to the back of that slid level.
+        - If ``post_only=False`` and ``price`` crosses, executes immediately as a taker in
+          strict FIFO order with Self-Trade Prevention (Cancel-Resting) against own quotes.
         """
         existing = self.maker_bid if side == BID else self.maker_ask
 
+        if strict_order_id:
+            if expected_order_id is None:
+                if existing is not None:
+                    return []
+            elif existing is None or existing.order_id != expected_order_id:
+                return []
+
         if price is None or qty <= 0:
             self.cancel_maker(side)
+            return []
+
+        # Preserve queue priority ONLY when the requested (pre-slide) target is unchanged.
+        # A stale aggressive replace that gets display-price slid back to existing.price
+        # still executes a cancel/replace and loses queue priority (real exchange behavior).
+        if (
+            existing is not None
+            and not force_replace
+            and existing.price == price
+            and existing.qty == qty
+        ):
+            if order_id_override is not None:
+                existing.order_id = order_id_override
             return []
 
         if post_only:
@@ -305,15 +344,6 @@ class IntegerTickLOB:
                 bb = self.best_bid
                 if price <= bb:
                     price = bb + 1
-
-        # Preserve queue priority if identical and not forced to cancel/replace
-        if (
-            existing is not None
-            and not force_replace
-            and existing.price == price
-            and existing.qty == qty
-        ):
-            return []
 
         if existing is not None:
             self.cancel_replace_count += 1
@@ -327,68 +357,179 @@ class IntegerTickLOB:
         fills: list[FillEvent] = []
         rem_qty = int(qty)
 
-        # Handle immediate crossing when post_only=False
+        # Handle immediate crossing when post_only=False (with strict FIFO & STP cancel-resting)
         if not post_only:
             if side == BID:
-                while rem_qty > 0 and self.bg_asks:
-                    ba = min(self.bg_asks)
+                while rem_qty > 0:
+                    has_bg = bool(self.bg_asks)
+                    has_m = self.maker_ask is not None
+                    if not has_bg and not has_m:
+                        break
+                    if has_bg and has_m:
+                        bg_best = min(self.bg_asks)
+                        ba = bg_best if bg_best < self.maker_ask.price else self.maker_ask.price
+                    elif has_bg:
+                        ba = min(self.bg_asks)
+                    else:
+                        ba = self.maker_ask.price  # type: ignore[union-attr]
                     if price < ba:
                         break
-                    mid_b = self.mid_ticks
-                    avail = self.bg_asks[ba]
-                    exec_q = min(rem_qty, avail)
-                    if exec_q == avail:
-                        del self.bg_asks[ba]
+
+                    if self.maker_ask is not None and self.maker_ask.price == ba:
+                        m = self.maker_ask
+                        if m.q_ahead > 0:
+                            mid_b = self.mid_ticks
+                            exec_q = min(rem_qty, m.q_ahead)
+                            m.q_ahead -= exec_q
+                            self._dec_bg(self.bg_asks, ba, exec_q)
+                            rem_qty -= exec_q
+                            fills.append(
+                                FillEvent(
+                                    time=time,
+                                    side=BID,
+                                    price_tick=ba,
+                                    price=ba * self.tick_size,
+                                    qty=exec_q,
+                                    mid_before_ticks=mid_b,
+                                    mid_before=mid_b * self.tick_size,
+                                    is_maker=False,
+                                    fee=exec_q * self.taker_fee,
+                                )
+                            )
+                        if rem_qty > 0 and m.q_ahead == 0:
+                            # Self-Trade Prevention (Cancel-Resting) before matching behind
+                            self.cancel_maker(ASK)
+                        if rem_qty > 0 and ba in self.bg_asks:
+                            mid_b = self.mid_ticks
+                            avail = self.bg_asks[ba]
+                            exec_q = min(rem_qty, avail)
+                            self._dec_bg(self.bg_asks, ba, exec_q)
+                            rem_qty -= exec_q
+                            fills.append(
+                                FillEvent(
+                                    time=time,
+                                    side=BID,
+                                    price_tick=ba,
+                                    price=ba * self.tick_size,
+                                    qty=exec_q,
+                                    mid_before_ticks=mid_b,
+                                    mid_before=mid_b * self.tick_size,
+                                    is_maker=False,
+                                    fee=exec_q * self.taker_fee,
+                                )
+                            )
                     else:
-                        self.bg_asks[ba] = avail - exec_q
-                    rem_qty -= exec_q
-                    fills.append(
-                        FillEvent(
-                            time=time,
-                            side=BID,
-                            price_tick=ba,
-                            price=ba * self.tick_size,
-                            qty=exec_q,
-                            mid_before_ticks=mid_b,
-                            mid_before=mid_b * self.tick_size,
-                            is_maker=False,
-                            fee=exec_q * self.taker_fee,
+                        mid_b = self.mid_ticks
+                        avail = self.bg_asks[ba]
+                        exec_q = min(rem_qty, avail)
+                        self._dec_bg(self.bg_asks, ba, exec_q)
+                        rem_qty -= exec_q
+                        fills.append(
+                            FillEvent(
+                                time=time,
+                                side=BID,
+                                price_tick=ba,
+                                price=ba * self.tick_size,
+                                qty=exec_q,
+                                mid_before_ticks=mid_b,
+                                mid_before=mid_b * self.tick_size,
+                                is_maker=False,
+                                fee=exec_q * self.taker_fee,
+                            )
                         )
-                    )
                 self._ensure_side_liquidity(ASK, price + 1)
             else:
-                while rem_qty > 0 and self.bg_bids:
-                    bb = max(self.bg_bids)
+                while rem_qty > 0:
+                    has_bg = bool(self.bg_bids)
+                    has_m = self.maker_bid is not None
+                    if not has_bg and not has_m:
+                        break
+                    if has_bg and has_m:
+                        bg_best = max(self.bg_bids)
+                        bb = bg_best if bg_best > self.maker_bid.price else self.maker_bid.price
+                    elif has_bg:
+                        bb = max(self.bg_bids)
+                    else:
+                        bb = self.maker_bid.price  # type: ignore[union-attr]
                     if price > bb:
                         break
-                    mid_b = self.mid_ticks
-                    avail = self.bg_bids[bb]
-                    exec_q = min(rem_qty, avail)
-                    if exec_q == avail:
-                        del self.bg_bids[bb]
+
+                    if self.maker_bid is not None and self.maker_bid.price == bb:
+                        m = self.maker_bid
+                        if m.q_ahead > 0:
+                            mid_b = self.mid_ticks
+                            exec_q = min(rem_qty, m.q_ahead)
+                            m.q_ahead -= exec_q
+                            self._dec_bg(self.bg_bids, bb, exec_q)
+                            rem_qty -= exec_q
+                            fills.append(
+                                FillEvent(
+                                    time=time,
+                                    side=ASK,
+                                    price_tick=bb,
+                                    price=bb * self.tick_size,
+                                    qty=exec_q,
+                                    mid_before_ticks=mid_b,
+                                    mid_before=mid_b * self.tick_size,
+                                    is_maker=False,
+                                    fee=exec_q * self.taker_fee,
+                                )
+                            )
+                        if rem_qty > 0 and m.q_ahead == 0:
+                            # Self-Trade Prevention (Cancel-Resting) before matching behind
+                            self.cancel_maker(BID)
+                        if rem_qty > 0 and bb in self.bg_bids:
+                            mid_b = self.mid_ticks
+                            avail = self.bg_bids[bb]
+                            exec_q = min(rem_qty, avail)
+                            self._dec_bg(self.bg_bids, bb, exec_q)
+                            rem_qty -= exec_q
+                            fills.append(
+                                FillEvent(
+                                    time=time,
+                                    side=ASK,
+                                    price_tick=bb,
+                                    price=bb * self.tick_size,
+                                    qty=exec_q,
+                                    mid_before_ticks=mid_b,
+                                    mid_before=mid_b * self.tick_size,
+                                    is_maker=False,
+                                    fee=exec_q * self.taker_fee,
+                                )
+                            )
                     else:
-                        self.bg_bids[bb] = avail - exec_q
-                    rem_qty -= exec_q
-                    fills.append(
-                        FillEvent(
-                            time=time,
-                            side=ASK,
-                            price_tick=bb,
-                            price=bb * self.tick_size,
-                            qty=exec_q,
-                            mid_before_ticks=mid_b,
-                            mid_before=mid_b * self.tick_size,
-                            is_maker=False,
-                            fee=exec_q * self.taker_fee,
+                        mid_b = self.mid_ticks
+                        avail = self.bg_bids[bb]
+                        exec_q = min(rem_qty, avail)
+                        self._dec_bg(self.bg_bids, bb, exec_q)
+                        rem_qty -= exec_q
+                        fills.append(
+                            FillEvent(
+                                time=time,
+                                side=ASK,
+                                price_tick=bb,
+                                price=bb * self.tick_size,
+                                qty=exec_q,
+                                mid_before_ticks=mid_b,
+                                mid_before=mid_b * self.tick_size,
+                                is_maker=False,
+                                fee=exec_q * self.taker_fee,
+                            )
                         )
-                    )
                 self._ensure_side_liquidity(BID, price - 1)
 
         if rem_qty > 0:
             bg_book = self.bg_bids if side == BID else self.bg_asks
             q_ahead = bg_book.get(price, 0)
+            if order_id_override is not None:
+                oid = order_id_override
+                if oid >= self._next_order_id:
+                    self._next_order_id = oid + 1
+            else:
+                oid = self._next_order_id
+                self._next_order_id += 1
             order = RestingOrder(
-                order_id=self._next_order_id,
+                order_id=oid,
                 side=side,
                 price=price,
                 qty=rem_qty,
@@ -398,7 +539,6 @@ class IntegerTickLOB:
                 initial_q_ahead=q_ahead,
                 initial_level_depth=q_ahead + rem_qty,
             )
-            self._next_order_id += 1
             if side == BID:
                 self.maker_bid = order
             else:
@@ -630,6 +770,7 @@ class IntegerTickLOB:
         *,
         stale_pull_frac: float = 0.0,
         front_bias: float = 0.0,
+        cancel_rng: random.Random | None = None,
     ) -> None:
         """Background LP book maintenance around latent fair value ``fair_ticks``.
 
@@ -637,6 +778,7 @@ class IntegerTickLOB:
         - Replenishes depth across ``num_levels`` ticks on each side so the book tracks fair value.
         - Prunes far-away background levels to keep the book compact and fast.
         """
+        c_rng = rng if cancel_rng is None else cancel_rng
         nearest_tick = int(round(fair_ticks))
         if abs(fair_ticks - nearest_tick) < 0.10:
             # Allow transient 2-tick spread when fair sits right on an integer tick
@@ -652,11 +794,11 @@ class IntegerTickLOB:
             stale_bids = [p for p in self.bg_bids if p > target_bid]
             for p in stale_bids:
                 q_cancel = max(1, int(round(self.bg_bids[p] * stale_pull_frac)))
-                self.cancel_background_limit(BID, p, q_cancel, rng, front_bias=front_bias)
+                self.cancel_background_limit(BID, p, q_cancel, c_rng, front_bias=front_bias)
             stale_asks = [p for p in self.bg_asks if p < target_ask]
             for p in stale_asks:
                 q_cancel = max(1, int(round(self.bg_asks[p] * stale_pull_frac)))
-                self.cancel_background_limit(ASK, p, q_cancel, rng, front_bias=front_bias)
+                self.cancel_background_limit(ASK, p, q_cancel, c_rng, front_bias=front_bias)
 
         # 2. Keep multi-level background depth populated around [target_bid, target_ask]
         ba = self.best_ask

@@ -34,6 +34,14 @@ class HawkesParams:
     beta: float
 
     def __post_init__(self) -> None:
+        if not (
+            math.isfinite(self.mu_buy)
+            and math.isfinite(self.mu_sell)
+            and math.isfinite(self.alpha_self)
+            and math.isfinite(self.alpha_cross)
+            and math.isfinite(self.beta)
+        ):
+            raise ValueError("All HawkesParams fields must be finite numbers.")
         if self.mu_buy <= 0.0 or self.mu_sell <= 0.0:
             raise ValueError("Baseline intensities mu_buy and mu_sell must be positive.")
         if self.alpha_self < 0.0 or self.alpha_cross < 0.0:
@@ -111,12 +119,25 @@ class BivariateHawkesProcess:
         rng: random.Random,
         *,
         burn_in: float = 0.0,
+        dead_time_s: float = 0.0,
     ) -> list[tuple[float, int]]:
-        """Simulate ``(time, side)`` events over ``[0, horizon]`` via Ogata thinning.
+        """Simulate ``(time, side)`` events over ``[0, horizon]`` via exact Ogata thinning.
 
         If ``burn_in > 0``, simulates over ``[-burn_in, horizon]`` and returns only events
         with ``t >= 0`` so the process starts in its stationary regime.
+        If ``dead_time_s > 0``, simulates the exact Type-I per-side refractory dead-time
+        Hawkes process where each side's effective intensity is identically zero on
+        ``[t_k^i, t_k^i + dead_time_s)`` (no hidden refractory arrivals or excitation).
         """
+        if not math.isfinite(horizon) or horizon < 0.0:
+            raise ValueError(f"horizon must be finite and >= 0, got {horizon}")
+        if not math.isfinite(burn_in) or burn_in < 0.0:
+            raise ValueError(f"burn_in must be finite and >= 0, got {burn_in}")
+        if not math.isfinite(dead_time_s) or dead_time_s < 0.0:
+            raise ValueError(f"dead_time_s must be finite and >= 0, got {dead_time_s}")
+        if horizon == 0.0:
+            return []
+
         p = self.params
         mu_b = p.mu_buy
         mu_s = p.mu_sell
@@ -127,10 +148,14 @@ class BivariateHawkesProcess:
         t = -float(burn_in)
         r_b = 0.0
         r_s = 0.0
+        ready_b = -math.inf
+        ready_s = -math.inf
+        use_dt = dead_time_s > 0.0
         events: list[tuple[float, int]] = []
 
-        # Because alpha_s, alpha_c >= 0 and beta > 0, total intensity is non-increasing
-        # between events, so the exact Ogata upper bound is lambda_b(t+) + lambda_s(t+).
+        # Because alpha_s, alpha_c >= 0 and beta > 0, the uncensored total intensity
+        # lambda_b(t) + lambda_s(t) is non-increasing between events and everywhere bounds
+        # the Type-I dead-time intensity (including across refractory->active transitions).
         lam_b = mu_b
         lam_s = mu_s
         m_bound = lam_b + lam_s
@@ -151,20 +176,31 @@ class BivariateHawkesProcess:
             lam_b = mu_b + a_s * r_b + a_c * r_s
             lam_s = mu_s + a_c * r_b + a_s * r_s
             lam_tot = lam_b + lam_s
+            if use_dt:
+                eff_b = lam_b if t >= ready_b else 0.0
+                eff_s = lam_s if t >= ready_s else 0.0
+                eff_tot = eff_b + eff_s
+            else:
+                eff_b = lam_b
+                eff_tot = lam_tot
 
             u_acc = rng.random() * m_bound
-            if u_acc < lam_b:
+            if u_acc < eff_b:
                 r_b += 1.0
+                if use_dt:
+                    ready_b = t + dead_time_s
                 if t >= 0.0:
                     events.append((t, BUY))
                 m_bound = lam_tot + a_s + a_c
-            elif u_acc < lam_tot:
+            elif u_acc < eff_tot:
                 r_s += 1.0
+                if use_dt:
+                    ready_s = t + dead_time_s
                 if t >= 0.0:
                     events.append((t, SELL))
                 m_bound = lam_tot + a_s + a_c
             else:
-                # Thinned candidate; tighten upper bound to current exact total intensity
+                # Thinned candidate; tighten upper bound to current exact uncensored total intensity
                 m_bound = lam_tot
 
         return events
@@ -192,8 +228,15 @@ def compensator_increments(
 
     for idx, (t_k, _side) in enumerate(events):
         dt = t_k - t_prev
-        decay = math.exp(-beta * dt)
-        increments[idx] = mu_tot * dt + (alpha_sum / beta) * r_tot * (1.0 - decay)
+        if dt < -1e-12:
+            raise ValueError(
+                f"compensator_increments requires non-decreasing timestamps: got {t_k} < {t_prev}"
+            )
+        dt = max(0.0, dt)
+        x = beta * dt
+        decay = math.exp(-x) if x < 700.0 else 0.0
+        one_minus_decay = -math.expm1(-x) if x < 700.0 else 1.0
+        increments[idx] = mu_tot * dt + (alpha_sum / beta) * r_tot * one_minus_decay
         r_tot = r_tot * decay + 1.0
         t_prev = t_k
 
@@ -202,6 +245,8 @@ def compensator_increments(
 
 def empirical_sign_autocorrelation(events: list[tuple[float, int]], lag: int = 1) -> float:
     """Empirical lag-``k`` autocorrelation of aggressive trade signs ``epsilon_n in {-1, +1}``."""
+    if lag < 1:
+        raise ValueError(f"lag must be >= 1, got {lag}")
     if len(events) <= lag + 2:
         return 0.0
     signs = np.fromiter((s for _, s in events), dtype=np.float64, count=len(events))
@@ -226,6 +271,8 @@ class OnlineHawkesTracker:
 
     def decay_to(self, time: float) -> tuple[float, float]:
         """Decay kernel states to ``time`` without adding an event and return ``(lam_b, lam_s)``."""
+        if not math.isfinite(time):
+            raise ValueError(f"OnlineHawkesTracker time must be finite, got {time}")
         dt = time - self.last_time
         if dt < -1e-12:
             raise ValueError(
@@ -244,6 +291,10 @@ class OnlineHawkesTracker:
 
     def observe_trade(self, time: float, aggressor_side: int, weight: float = 1.0) -> tuple[float, float]:
         """Incorporate a public aggressive trade at ``time`` and return updated ``(lam_b, lam_s)``."""
+        if aggressor_side not in (BUY, SELL):
+            raise ValueError(f"aggressor_side must be BUY ({BUY}) or SELL ({SELL}), got {aggressor_side}")
+        if not math.isfinite(weight) or weight < 0.0:
+            raise ValueError(f"weight must be finite and >= 0, got {weight}")
         self.decay_to(time)
         if aggressor_side == BUY:
             self.r_buy += weight

@@ -124,3 +124,49 @@ def test_exp5_and_exp6_smoke_and_conservation(tmp_path: Path) -> None:
         assert len(qt["by_quote_age"]) == 4
         assert len(qt["by_queue_x_regime"]) == 4
 
+
+def test_exp6_single_active_path_bucket_ci_non_degenerate() -> None:
+    """When >=2 distinct fills land in only 1 active path out of many, CI must fall back instead of returning 0."""
+    from queue_mm.accounting import FillDiagnostic
+    from queue_mm.experiments import summarize_fill_queue_toxicity
+
+    def _mk(mo5: float) -> FillDiagnostic:
+        return FillDiagnostic(
+            time=1.0,
+            side=1,
+            qty=1,
+            is_maker=True,
+            is_toxic_sweep=False,
+            in_hawkes_burst=False,
+            q_ahead_at_place=0,
+            level_depth_at_place=1,
+            initial_queue_quantile=0.0,
+            q_ahead_before_trade=0,
+            q_behind_at_fill=0,
+            quote_age_s=0.1,
+            obi_before_trade=0.0,
+            gross_spread_ticks=0.5,
+            markout_1s_ticks=mo5,
+            markout_5s_ticks=mo5,
+            markout_30s_ticks=mo5,
+            net_edge_5s_ticks=0.5 + mo5,
+        )
+
+    f_a, f_b = _mk(2.0), _mk(4.0)
+    path_fills: list[list[FillDiagnostic]] = [[f_a, f_b]] + [[] for _ in range(399)]
+    res = summarize_fill_queue_toxicity([f_a, f_b], path_fills=path_fills)
+    assert abs(res["overall"]["markout_5s_ticks"] - 3.0) < 1e-12
+    assert res["overall"]["markout_5s_ci95"] > 0.0
+
+
+def test_summarize_paths_handles_high_notional_ulp_conservation() -> None:
+    """summarize_paths must accept ULP-scaled conservation errors on high-notional non-dyadic prices."""
+    from queue_mm.experiments import run_monte_carlo, summarize_paths
+    from queue_mm.simulator import SimConfig
+
+    cfg = SimConfig(horizon_s=40.0, initial_mid_tick=10_000_000, tick_size=0.01)
+    attrs = run_monte_carlo("naive-fixed", cfg, derive_path_seeds(42, 5))
+    summary = summarize_paths(attrs)
+    assert summary["n_paths"] == 5
+    assert summary["max_conservation_error"] < 1e-9
+

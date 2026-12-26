@@ -291,3 +291,78 @@ def test_deribit_trade_aggregation_and_coalescence() -> None:
     assert len(waves) == 2
     assert [s for _, s in waves] == [BUY, SELL]
     assert fano_factor([t for t, _ in waves], max(10.0, horizon_s), 5.0) >= 0.0
+
+
+def test_dead_time_likelihood_rejects_refractory_violation_and_zero_active_duration() -> None:
+    """Dead-time LL must return -inf on refractory violations and MLE must guard zero active duration."""
+    import pytest
+
+    bad_events = [(0.0, BUY), (0.001, BUY), (0.002, BUY), (0.003, BUY), (0.050, SELL)]
+    times = np.array([t for t, _ in bad_events], dtype=np.float64)
+    sides = np.array([s for _, s in bad_events], dtype=np.int8)
+    ll, _ = hawkes_log_likelihood_and_grad(times, sides, 0.1, 1.0, 1.0, 1.0, 0.2, 5.0, dead_time_s=0.01)
+    assert ll == -math.inf
+
+    with pytest.raises(ValueError, match="refractory"):
+        fit_bivariate_hawkes_mle(bad_events, 0.1, dead_time_s=0.01)
+
+    zero_act = [(0.0, BUY), (0.0, SELL), (0.01, BUY), (0.01, SELL), (0.02, BUY), (0.02, SELL)]
+    with pytest.raises(ValueError, match="Active non-refractory"):
+        fit_bivariate_hawkes_mle(zero_act, 0.02, dead_time_s=0.01)
+
+
+def test_bfgs_does_not_claim_false_convergence_on_ill_conditioned_objective() -> None:
+    """Box-aware BFGS must never claim converged=True while projected ||grad||_inf >> gtol."""
+    from queue_mm.calibrate import _bfgs_minimize
+
+    def obj(z: np.ndarray) -> tuple[float, np.ndarray]:
+        x0, x1 = float(z[0]), float(z[1])
+        val = 1e7 + 1e-4 * (x0 - 10.0) ** 2 + 1e6 * (x1 - x0 * x0) ** 2
+        g0 = 2e-4 * (x0 - 10.0) - 4e6 * x0 * (x1 - x0 * x0)
+        g1 = 2e6 * (x1 - x0 * x0)
+        return val, np.array([g0, g1], dtype=np.float64)
+
+    _z, _f, g, conv, _it = _bfgs_minimize(
+        obj,
+        np.array([1.0, 1.0]),
+        z_lo=np.array([-50.0, -50.0]),
+        z_hi=np.array([50.0, 50.0]),
+        max_iter=20,
+        gtol=1e-6,
+    )
+    if conv:
+        assert float(np.linalg.norm(g, ord=np.inf)) < 1e-6
+
+
+def test_fano_factor_non_dyadic_bin_width_no_extra_empty_bin() -> None:
+    """Non-dyadic bin widths (e.g. 0.3s over 300s) must not append an extra empty bin beyond horizon."""
+    # Put exactly 2 events in every 0.3s bin across [0, 300.0) -> variance MUST be exactly 0.0!
+    times = [i * 0.3 + off for i in range(1000) for off in (0.05, 0.20)]
+    assert fano_factor(times, 300.0, 0.3) == 0.0
+
+
+def test_single_sided_gof_and_interleaved_deribit_ties_and_extreme_scale_mle() -> None:
+    """Single-sided tapes yield finite GOF, interleaved ties merge cleanly, and tiny-T MLE beats Poisson."""
+    # 1. Single-sided (all BUY) tape -> no NaNs in GOF
+    rng = random.Random(7)
+    evs_buy = sorted((rng.random() * 10.0, BUY) for _ in range(40))
+    fit_b = fit_bivariate_hawkes_mle(evs_buy, 10.0)
+    gof_b = evaluate_goodness_of_fit(evs_buy, 10.0, fit_b, mc_replications=4, seed=1)
+    assert math.isfinite(gof_b["time_rescaling"]["hawkes"]["sell"]["mean"])
+    assert math.isfinite(gof_b["time_rescaling"]["poisson"]["sell"]["mean"])
+
+    # 2. Interleaved identical-timestamp fills (buy, sell, buy) merge into 2 simultaneous orders
+    raw = [
+        {"trade_seq": 1, "timestamp": 1700000000000, "direction": "buy", "price": 100.0, "amount": 10.0},
+        {"trade_seq": 2, "timestamp": 1700000000000, "direction": "sell", "price": 100.0, "amount": 20.0},
+        {"trade_seq": 3, "timestamp": 1700000000000, "direction": "buy", "price": 100.0, "amount": 30.0},
+    ]
+    evs_i, sizes_i, _h_i, meta_i = aggregate_deribit_trades(raw)
+    assert meta_i["aggregated_aggressive_orders"] == 2
+    assert evs_i == [(0.0, BUY), (0.0, SELL)]
+    assert sizes_i == [40.0, 20.0]
+
+    # 3. Extreme microsecond timescale (T = 1e-5) dynamically expands box bounds so Hawkes >= Poisson LL
+    tiny_evs = [(i * 1e-6, BUY if i % 2 == 0 else SELL) for i in range(1, 10)]
+    fit_tiny = fit_bivariate_hawkes_mle(tiny_evs, 1e-5)
+    assert fit_tiny.log_likelihood >= fit_tiny.poisson_log_likelihood - 1e-3

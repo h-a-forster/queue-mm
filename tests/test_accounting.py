@@ -228,3 +228,36 @@ def test_fill_diagnostics_zero_post_fill_leakage_and_partial_fills() -> None:
     lob.assert_invariants()
 
 
+def test_conservation_high_notional_non_dyadic_asset_prices_and_validation() -> None:
+    """High non-dyadic asset prices ($10,000+) must not trip spurious ULP conservation failures."""
+    cfg = SimConfig(horizon_s=40.0, initial_mid_tick=1_000_000, tick_size=0.01)
+    attr = run_simulation(make_policy("naive-fixed"), cfg, seed=42)
+    assert attr.total_fills > 0
+    assert attr.max_conservation_error < 1e-10
+
+    with pytest.raises(ValueError, match="tick_size"):
+        compute_path_attribution(
+            fills=[],
+            mid_times=[0.0, 1.0],
+            mid_prices=[100.0, 100.0],
+            horizon_T=1.0,
+            tick_size=0.0,
+            inventory_std=0.0,
+            max_abs_inventory=0,
+            cancel_replace_count=0,
+            queue_resets_same_price=0,
+        )
+    with pytest.raises(ValueError, match="non-decreasing"):
+        compute_path_attribution(
+            fills=[],
+            mid_times=[0.0, 2.0, 1.0],
+            mid_prices=[100.0, 100.0, 100.0],
+            horizon_T=2.0,
+            tick_size=0.01,
+            inventory_std=0.0,
+            max_abs_inventory=0,
+            cancel_replace_count=0,
+            queue_resets_same_price=0,
+        )
+
+

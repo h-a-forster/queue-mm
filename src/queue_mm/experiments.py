@@ -117,17 +117,24 @@ def summarize_paths(attrs: list[PathAttribution]) -> dict[str, Any]:
     vols = np.array([a.total_volume for a in attrs], dtype=np.float64)
     benign = np.array([a.benign_volume for a in attrs], dtype=np.float64)
     toxic = np.array([a.toxic_volume for a in attrs], dtype=np.float64)
+    active_attrs = [a for a in attrs if a.total_volume > 0]
     tox_share = np.array(
-        [a.toxic_volume / a.total_volume if a.total_volume > 0 else 0.0 for a in attrs],
+        [a.toxic_volume / a.total_volume for a in active_attrs],
         dtype=np.float64,
     )
     cr = np.array([a.cancel_replace_count for a in attrs], dtype=np.float64)
     pure_cancels = np.array([a.cancel_count for a in attrs], dtype=np.float64)
     total_cancels = np.array([a.total_cancel_count for a in attrs], dtype=np.float64)
-    active_attrs = [a for a in attrs if a.total_volume > 0]
     spr_per_lot = np.array([a.gross_spread_per_lot_ticks for a in active_attrs], dtype=np.float64)
     max_cons_err = float(max(a.max_conservation_error for a in attrs))
-    assert max_cons_err < 1e-12, f"Conservation error exceeded 1e-12: {max_cons_err:.3e}"
+    max_scale = max(
+        (max(abs(a.terminal_mid) * max(1, a.max_abs_inventory), abs(a.final_cash)) for a in attrs),
+        default=1.0,
+    )
+    eff_tol = max(1e-12, 64.0 * math.ulp(max(1.0, max_scale)))
+    assert max_cons_err <= eff_tol, (
+        f"Conservation error exceeded tolerance {eff_tol:.3e}: {max_cons_err:.3e}"
+    )
 
     pnl_mean, pnl_ci95 = _mean_ci95(pnls)
     pnl_std = float(np.std(pnls, ddof=1)) if n > 1 else 0.0
@@ -149,7 +156,16 @@ def summarize_paths(attrs: list[PathAttribution]) -> dict[str, Any]:
     vol_mean, vol_ci95 = _mean_ci95(vols)
     ben_mean, ben_ci95 = _mean_ci95(benign)
     tox_mean, tox_ci95 = _mean_ci95(toxic)
-    tox_pct_mean, tox_pct_ci95 = _mean_ci95(tox_share * 100.0)
+    if active_attrs:
+        n_act_t = len(active_attrs)
+        tox_pct_mean = float(np.mean(tox_share * 100.0))
+        tox_pct_ci95 = (
+            1.96 * float(np.std(tox_share * 100.0, ddof=1) / math.sqrt(n_act_t))
+            if n_act_t > 1
+            else 0.0
+        )
+    else:
+        tox_pct_mean, tox_pct_ci95 = 0.0, 0.0
     cr_mean, _ = _mean_ci95(cr)
     cancel_mean, _ = _mean_ci95(pure_cancels)
     total_cancel_mean, _ = _mean_ci95(total_cancels)
@@ -391,8 +407,10 @@ def run_exp5_real_btc_hawkes(
         beta=1.0,
     )
 
-    cfg_hawkes = SimConfig(custom_hawkes_params=cal_params)
-    cfg_poisson = SimConfig(custom_hawkes_params=pois_params)
+    # Keep the deployed calibrated BTC-PERP Hawkes detector active in BOTH regimes so the
+    # Poisson counterfactual tests the identical strategy without leaking DGP alpha=0 as an oracle.
+    cfg_hawkes = SimConfig(custom_hawkes_params=cal_params, tracker_hawkes_params=cal_params)
+    cfg_poisson = SimConfig(custom_hawkes_params=pois_params, tracker_hawkes_params=cal_params)
     exp5_seeds = derive_path_seeds(master_seed + 5, n_paths)
 
     pool_cm = ProcessPoolExecutor() if use_multiprocessing else None
@@ -474,6 +492,28 @@ def _summarize_fill_bucket(
 
     qtys = np.array([f.qty for f in bucket], dtype=np.float64)
     tot_vol = float(np.sum(qtys))
+    if tot_vol <= 0.0:
+        return {
+            "label": label,
+            "n_fills": n,
+            "fill_share_pct": (100.0 * n / total_fills) if total_fills > 0 else 0.0,
+            "total_volume": 0,
+            "mean_q_ahead_at_place": 0.0,
+            "mean_initial_queue_quantile": 0.0,
+            "mean_q_ahead_before_trade": 0.0,
+            "mean_quote_age_s": 0.0,
+            "gross_spread_ticks": 0.0,
+            "markout_1s_ticks": 0.0,
+            "markout_1s_ci95": 0.0,
+            "markout_5s_ticks": 0.0,
+            "markout_5s_ci95": 0.0,
+            "markout_30s_ticks": 0.0,
+            "markout_30s_ci95": 0.0,
+            "net_edge_5s_ticks": 0.0,
+            "net_edge_5s_ci95": 0.0,
+            "toxic_sweep_pct": 0.0,
+            "hawkes_burst_pct": 0.0,
+        }
     w = qtys / tot_vol
     use_clustered = path_buckets is not None and len(path_buckets) >= 2
 
@@ -495,12 +535,12 @@ def _summarize_fill_bucket(
                 dtype=np.float64,
                 count=n_paths,
             )
+            n_active = int(np.sum(w_m > 0.0))
             w_bar = float(np.mean(w_m))
-            if w_bar <= 0.0:
-                return mean, 0.0
-            resid = y_m - mean * w_m
-            se = math.sqrt(float(np.var(resid, ddof=1)) / n_paths) / w_bar
-            return mean, 1.96 * se
+            if w_bar > 0.0 and n_active >= 2:
+                resid = y_m - mean * w_m
+                se = math.sqrt(float(np.var(resid, ddof=1)) / n_paths) / w_bar
+                return mean, 1.96 * se
         var = float(np.dot(w, (vals - mean) ** 2))
         n_eff = float((tot_vol * tot_vol) / np.sum(qtys * qtys))
         se = math.sqrt(var / max(n_eff, 1.0))
@@ -517,10 +557,18 @@ def _summarize_fill_bucket(
         "n_fills": n,
         "fill_share_pct": (100.0 * n / total_fills) if total_fills > 0 else 0.0,
         "total_volume": int(tot_vol),
-        "mean_q_ahead_at_place": float(np.mean([f.q_ahead_at_place for f in bucket])),
-        "mean_initial_queue_quantile": float(np.mean([f.initial_queue_quantile for f in bucket])),
-        "mean_q_ahead_before_trade": float(np.mean([f.q_ahead_before_trade for f in bucket])),
-        "mean_quote_age_s": float(np.mean([f.quote_age_s for f in bucket])),
+        "mean_q_ahead_at_place": float(
+            np.dot(w, np.array([f.q_ahead_at_place for f in bucket], dtype=np.float64))
+        ),
+        "mean_initial_queue_quantile": float(
+            np.dot(w, np.array([f.initial_queue_quantile for f in bucket], dtype=np.float64))
+        ),
+        "mean_q_ahead_before_trade": float(
+            np.dot(w, np.array([f.q_ahead_before_trade for f in bucket], dtype=np.float64))
+        ),
+        "mean_quote_age_s": float(
+            np.dot(w, np.array([f.quote_age_s for f in bucket], dtype=np.float64))
+        ),
         "gross_spread_ticks": gs_m,
         "markout_1s_ticks": mo1_m,
         "markout_1s_ci95": mo1_ci,

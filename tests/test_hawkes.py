@@ -173,3 +173,67 @@ def test_hawkes_bivariate_per_side_time_rescaling_exp1() -> None:
         crit_01 = 1.63 / math.sqrt(arr.size)
         assert ks_d < crit_01, f"{label} KS={ks_d:.4f} >= crit={crit_01:.4f}"
 
+
+def test_type_i_dead_time_simulation_passes_exact_exp1_ks() -> None:
+    """Exact Type-I dead-time Ogata thinning must satisfy Exp(1) time-rescaling even at high rho/rate."""
+    from queue_mm.calibrate import bivariate_compensator_increments, ks_test_exp1
+
+    params = HawkesParams(mu_buy=5.0, mu_sell=5.0, alpha_self=14.0, alpha_cross=3.0, beta=20.0)
+    dead_time_s = 0.010
+    events = BivariateHawkesProcess(params).simulate(
+        horizon=400.0, rng=random.Random(1234), burn_in=0.0, dead_time_s=dead_time_s
+    )
+    assert len(events) > 2000
+
+    # Verify strict per-side refractory spacing
+    last_b = -math.inf
+    last_s = -math.inf
+    for t_ev, s_ev in events:
+        if s_ev == BUY:
+            assert t_ev - last_b >= dead_time_s - 1e-12
+            last_b = t_ev
+        else:
+            assert t_ev - last_s >= dead_time_s - 1e-12
+            last_s = t_ev
+
+    tot, buy, sell = bivariate_compensator_increments(events, params, dead_time_s=dead_time_s)
+    assert abs(float(np.mean(tot)) - 1.0) < 0.03
+    assert ks_test_exp1(tot)[1] > 0.05
+    assert ks_test_exp1(buy)[1] > 0.05
+    assert ks_test_exp1(sell)[1] > 0.05
+
+
+def test_hawkes_input_guards_and_small_dt_precision() -> None:
+    """Validate NaN/Inf guards, lag/horizon/side/weight checks, and expm1 small-dt precision."""
+    with pytest.raises(ValueError, match="finite"):
+        HawkesParams(mu_buy=float("nan"), mu_sell=1.0, alpha_self=0.1, alpha_cross=0.0, beta=1.0)
+    with pytest.raises(ValueError, match="finite"):
+        HawkesParams(mu_buy=float("inf"), mu_sell=1.0, alpha_self=0.1, alpha_cross=0.0, beta=1.0)
+
+    params = HawkesParams(mu_buy=1.0, mu_sell=1.0, alpha_self=5e-7, alpha_cross=2e-7, beta=1e-6)
+    proc = BivariateHawkesProcess(params)
+    with pytest.raises(ValueError, match="burn_in"):
+        proc.simulate(10.0, random.Random(1), burn_in=-1.0)
+    with pytest.raises(ValueError, match="horizon"):
+        proc.simulate(-1.0, random.Random(1))
+    with pytest.raises(ValueError, match="dead_time_s"):
+        proc.simulate(10.0, random.Random(1), dead_time_s=-0.01)
+
+    # Small beta * dt precision via expm1 (beta * dt = 1e-17)
+    inc = compensator_increments([(0.0, BUY), (1e-11, BUY)], params)
+    # Exact: mu_tot * 1e-11 + alpha_sum * 1 * 1e-11 = 2.0000007e-11
+    assert abs(float(inc[1]) - 2.0000007e-11) < 1e-24
+
+    with pytest.raises(ValueError, match="non-decreasing"):
+        compensator_increments([(1.0, BUY), (0.5, SELL)], params)
+    with pytest.raises(ValueError, match="lag"):
+        empirical_sign_autocorrelation([(0.1, BUY), (0.2, SELL)], lag=0)
+
+    tracker = OnlineHawkesTracker(params)
+    with pytest.raises(ValueError, match="finite"):
+        tracker.decay_to(float("nan"))
+    with pytest.raises(ValueError, match="aggressor_side"):
+        tracker.observe_trade(1.0, 999)
+    with pytest.raises(ValueError, match="weight"):
+        tracker.observe_trade(1.0, BUY, weight=-1.0)
+

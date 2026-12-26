@@ -1,11 +1,11 @@
 """Capture a bounded 5-min public Deribit BTC-PERPETUAL tape + L2 book and fit bivariate Hawkes MLE.
 
 Saves a compact JSON artifact (~130 KB) to ``data/deribit_btc_perp_calibration.json`` containing:
-- Public L2 top-5 order book snapshots (start & end of capture)
+- Public L2 top-5 order book snapshots (bracketing the REST capture fetch)
 - Nanosecond-aggregated aggressive market-order arrival tape
 - Exact O(N) bivariate exponential Hawkes MLE at BOTH:
   1. Raw nanosecond matching-engine timescale (0 ms coalescence)
-  2. Reaction-scale order-wave timescale (5 ms same-side coalescence, matching baseline maker latency)
+  2. Reaction-scale order-wave timescale (default 10 ms per-side Type-I refractory coalescence)
 - Time-rescaling Exp(1) KS goodness-of-fit, trade-sign ACF, and multi-horizon Fano overdispersion
 """
 

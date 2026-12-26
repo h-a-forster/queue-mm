@@ -196,3 +196,83 @@ def test_multi_level_sweep_hits_deep_maker_in_strict_fifo_order() -> None:
     assert (lob.maker_ask.q_ahead, lob.maker_ask.qty, lob.maker_ask.q_behind) == (0, 1, 4)
     lob.assert_invariants()
 
+
+def test_post_only_false_preserves_opposite_maker_queue_and_prevents_self_trade() -> None:
+    """Crossing with post_only=False must preserve opposite-maker FIFO invariants and prevent self-trade."""
+    # Case 1: crossing qty consumes strictly from q_ahead ahead of own resting ask
+    lob = IntegerTickLOB(initial_mid_tick=10_000, base_depth=10)
+    lob.place_or_replace_maker(ASK, 10_001, 2, time=0.0)
+    lob.add_background_limit(ASK, 10_001, 5)
+    fills = lob.place_or_replace_maker(BID, 10_001, 3, time=1.0, post_only=False)
+    assert len(fills) == 1 and fills[0].qty == 3 and fills[0].is_maker is False
+    assert lob.maker_ask is not None
+    assert (lob.maker_ask.q_ahead, lob.maker_ask.q_behind) == (7, 5)
+    lob.assert_invariants()
+
+    # Case 2: crossing reaches own resting ask -> STP cancels resting ask, no crossed book
+    lob2 = IntegerTickLOB(initial_mid_tick=10_000, base_depth=10)
+    lob2.bg_bids = {9_999: 10}
+    lob2.place_or_replace_maker(ASK, 10_000, 2, time=0.0)
+    fills2 = lob2.place_or_replace_maker(BID, 10_000, 1, time=1.0, post_only=False)
+    assert fills2 == []
+    assert lob2.maker_ask is None
+    assert lob2.maker_bid is not None and lob2.maker_bid.price == 10_000
+    lob2.assert_invariants()
+
+
+def test_post_only_display_price_slide_resets_queue_priority() -> None:
+    """A stale aggressive replace slid back to existing.price must execute a cancel/replace and lose priority."""
+    lob = IntegerTickLOB(initial_mid_tick=10_000, base_depth=5)
+    lob.bg_bids[10_000] = 5
+    lob.place_or_replace_maker(BID, 10_000, 1, time=0.0)
+    # Move maker to front of queue by adding behind and trading ahead
+    lob.add_background_limit(BID, 10_000, 5)
+    lob.execute_market_order(ASK, 5, time=0.5)
+    assert lob.maker_bid is not None
+    assert (lob.maker_bid.q_ahead, lob.maker_bid.q_behind) == (0, 5)
+
+    # Stale in-flight replace to 10_001 (== best_ask) slides back to 10_000 -> must reset to back!
+    lob.place_or_replace_maker(BID, 10_001, 1, time=1.0, post_only=True)
+    assert lob.maker_bid is not None
+    assert (lob.maker_bid.q_ahead, lob.maker_bid.q_behind) == (5, 0)
+    assert lob.cancel_replace_count == 1
+    assert lob.queue_resets_same_price == 1
+    lob.assert_invariants()
+
+
+def test_strict_order_id_rejects_stale_replace_on_filled_order() -> None:
+    """With strict_order_id=True, a replace referencing an already-filled order must be rejected."""
+    lob = IntegerTickLOB(initial_mid_tick=10_000, base_depth=2)
+    lob.place_or_replace_maker(
+        BID, 10_000, 1, time=0.0, strict_order_id=True, expected_order_id=None, order_id_override=7
+    )
+    assert lob.maker_bid is not None and lob.maker_bid.order_id == 7
+
+    # Fill the resting order completely
+    fills = lob.execute_market_order(ASK, 3, time=0.5)
+    assert len(fills) == 1 and lob.maker_bid is None
+
+    # Stale replace targeting order_id=7 must be rejected (no resurrection)
+    lob.place_or_replace_maker(
+        BID, 9_999, 1, time=0.6, strict_order_id=True, expected_order_id=7, order_id_override=8
+    )
+    assert lob.maker_bid is None
+    lob.assert_invariants()
+
+
+def test_lob_validation_and_cancel_ahead_clamping() -> None:
+    """Invalid LOB parameters raise ValueError and _sample_cancel_ahead clamps out-of-range inputs."""
+    import pytest
+
+    from queue_mm.lob import _sample_cancel_ahead
+
+    with pytest.raises(ValueError, match="tick_size"):
+        IntegerTickLOB(tick_size=0.0)
+    with pytest.raises(ValueError, match="num_levels"):
+        IntegerTickLOB(num_levels=0)
+    with pytest.raises(ValueError, match="base_depth"):
+        IntegerTickLOB(base_depth=0)
+
+    rng = random.Random(7)
+    assert _sample_cancel_ahead(3, 2, 10, rng, front_bias=-0.5) == 3
+

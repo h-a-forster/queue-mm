@@ -128,6 +128,13 @@ def compute_path_attribution(
     """Compute exact P&L decomposition and post-fill markout curves, asserting conservation."""
     if not mid_times or len(mid_times) != len(mid_prices):
         raise ValueError("mid_times and mid_prices must be non-empty and of equal length.")
+    if not math.isfinite(tick_size) or tick_size <= 0.0:
+        raise ValueError(f"tick_size must be finite and positive, got {tick_size}")
+    for i in range(1, len(mid_times)):
+        if mid_times[i] < mid_times[i - 1]:
+            raise ValueError(
+                f"mid_times must be non-decreasing: mid_times[{i}]={mid_times[i]} < {mid_times[i - 1]}"
+            )
 
     terminal_mid = mid_price_at(mid_times, mid_prices, horizon_T)
 
@@ -157,7 +164,13 @@ def compute_path_attribution(
     cash = math.fsum(cash_terms)
     gross_spread = math.fsum(spread_terms)
     net_fees = math.fsum(fee_terms)
-    exact_total_pnl = math.fsum((*cash_terms, inventory * terminal_mid))
+    inv_term = inventory * terminal_mid
+    exact_total_pnl = math.fsum((*cash_terms, inv_term))
+    max_notional_term = max(
+        (abs(x) for x in (*cash_terms, inv_term)),
+        default=1.0,
+    )
+    eff_tol = max(conservation_tol, 64.0 * math.ulp(max(1.0, max_notional_term)))
 
     # Exact decomposition across canonical horizons (1s, 5s, 30s)
     decompositions: dict[float, HorizonDecomposition] = {}
@@ -180,10 +193,11 @@ def compute_path_attribution(
         err = abs(reconstructed - exact_total_pnl)
         if err > max_err:
             max_err = err
-        if err > conservation_tol:
+        if err > eff_tol:
             raise AssertionError(
                 f"P&L conservation violated at tau={tau}s: "
-                f"reconstructed={reconstructed:.15f}, exact={exact_total_pnl:.15f}, err={err:.3e}"
+                f"reconstructed={reconstructed:.15f}, exact={exact_total_pnl:.15f}, "
+                f"err={err:.3e} > tol={eff_tol:.3e}"
             )
         decompositions[tau] = HorizonDecomposition(
             horizon_s=tau,

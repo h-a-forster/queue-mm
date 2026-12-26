@@ -142,6 +142,14 @@ class AvellanedaStoikovPolicy(QuotePolicy):
         kappa: float = 2.1,
         horizon_cap_s: float = 15.0,
     ) -> None:
+        if gamma <= 0.0 or not math.isfinite(gamma):
+            raise ValueError(f"gamma must be finite and positive, got {gamma}")
+        if kappa <= 0.0 or not math.isfinite(kappa):
+            raise ValueError(f"kappa must be finite and positive, got {kappa}")
+        if sigma_ticks < 0.0 or not math.isfinite(sigma_ticks):
+            raise ValueError(f"sigma_ticks must be finite and >= 0, got {sigma_ticks}")
+        if horizon_cap_s <= 0.0 or not math.isfinite(horizon_cap_s):
+            raise ValueError(f"horizon_cap_s must be finite and positive, got {horizon_cap_s}")
         self.quote_size = quote_size
         self.gamma = gamma
         self.sigma_ticks = sigma_ticks
@@ -390,14 +398,22 @@ class QueueAwareFullPolicy(QuotePolicy):
             bid_h = 0.0
         else:
             bid_h = self.hysteresis
-            if obs.resting_bid is not None and self.hysteresis > 0.0:
+            if (
+                obs.resting_bid is not None
+                and self.hysteresis > 0.0
+                and obs.resting_bid.q_behind > 0
+            ):
                 bid_h += self.front_queue_bonus * (1.0 - obs.resting_bid.queue_fraction)
 
         if ask_under_pressure:
             ask_h = 0.0
         else:
             ask_h = self.hysteresis
-            if obs.resting_ask is not None and self.hysteresis > 0.0:
+            if (
+                obs.resting_ask is not None
+                and self.hysteresis > 0.0
+                and obs.resting_ask.q_behind > 0
+            ):
                 ask_h += self.front_queue_bonus * (1.0 - obs.resting_ask.queue_fraction)
 
         # Hard inventory cap stops quoting the risk-increasing side
